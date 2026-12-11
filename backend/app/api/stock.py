@@ -81,6 +81,7 @@ async def list_inward(
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
     product_id: Optional[int] = None,
+    ledger_id: Optional[int] = None,
 ):
     s = _schema(fy)
     conds = ["1=1"]
@@ -94,6 +95,9 @@ async def list_inward(
     if product_id:
         conds.append("product_id = :pid")
         params["pid"] = product_id
+    if ledger_id:
+        conds.append("ledger_id = :ledger_id")
+        params["ledger_id"] = ledger_id
     where = " AND ".join(conds)
     result = await db.execute(
         text(f"SELECT * FROM {s}.stock_inward WHERE {where} ORDER BY inward_date DESC"), params
@@ -124,6 +128,7 @@ async def get_pending_inward_for_outward(
     db: DBSession,
     fy: str = Query(default="2026_2027"),
     ledger_id: Optional[int] = Query(None),
+    exclude_outward_id: Optional[int] = Query(None),
 ):
     """Return inward vouchers with per-line-item balance quantities."""
     s = _schema(fy)
@@ -133,41 +138,53 @@ async def get_pending_inward_for_outward(
         ledger_filter = "AND si.ledger_id = :lid"
         params["lid"] = ledger_id
 
+    exclude_out_filter = ""
+    if exclude_outward_id:
+        exclude_out_filter = "AND so.id != :eoid"
+        params["eoid"] = exclude_outward_id
+
     result = await db.execute(
         text(f"""
         WITH i_lines AS (
           SELECT si.id AS inward_id,
-            si.product_id AS hdr_product_id, si.quantity AS hdr_qty,
+            si.product_id AS hdr_product_id,
+            si.process_id AS hdr_process_id,
+            si.quantity AS hdr_qty,
             si.items AS hdr_items
           FROM {s}.stock_inward si WHERE 1=1 {ledger_filter}
         ),
         in_lines AS (
-          SELECT inward_id, hdr_product_id AS product_id, hdr_qty AS line_qty,
-            NULL::int AS process_id
+          SELECT inward_id,
+            hdr_product_id AS product_id,
+            hdr_qty AS line_qty,
+            hdr_process_id AS process_id
           FROM i_lines
           WHERE jsonb_array_length(COALESCE(hdr_items, '[]'::jsonb)) = 0
             AND hdr_product_id IS NOT NULL
           UNION ALL
-          SELECT inward_id, (item->>'product_id')::int AS product_id,
-            (item->>'quantity')::numeric AS line_qty,
-            (item->>'process_id')::int AS process_id
+          SELECT inward_id,
+            NULLIF(item->>'product_id', '')::int AS product_id,
+            COALESCE(NULLIF(item->>'quantity', ''), '0')::numeric AS line_qty,
+            COALESCE(NULLIF(item->>'process_id', ''), hdr_process_id) AS process_id
           FROM i_lines,
             jsonb_array_elements(COALESCE(hdr_items, '[]'::jsonb)) AS item
           WHERE jsonb_array_length(COALESCE(hdr_items, '[]'::jsonb)) > 0
+            AND NULLIF(item->>'product_id', '') IS NOT NULL
         ),
-        -- Outward items matched only by inward_id + product_id (ignoring process)
+        -- Outward items matched by inward_id + product_id
         out_dispatched AS (
-          SELECT COALESCE((o_item->>'inward_id')::int, so.inward_id) AS inward_id,
-            COALESCE((o_item->>'product_id')::int, so.product_id) AS product_id,
-            SUM(COALESCE((o_item->>'quantity')::numeric, so.quantity)) AS dispatched
+          SELECT
+            COALESCE(NULLIF(o_item->>'inward_id', ''), NULLIF(so.inward_id::text, ''))::int AS inward_id,
+            COALESCE(NULLIF(o_item->>'product_id', ''), NULLIF(so.product_id::text, ''))::int AS product_id,
+            SUM(COALESCE(NULLIF(o_item->>'quantity', ''), NULLIF(so.quantity::text, ''), '0')::numeric) AS dispatched
           FROM {s}.stock_outward so
           LEFT JOIN LATERAL jsonb_array_elements(
             CASE WHEN jsonb_array_length(COALESCE(so.items, '[]'::jsonb)) > 0
               THEN so.items ELSE NULL END
           ) AS o_item ON TRUE
-          WHERE COALESCE((o_item->>'inward_id')::int, so.inward_id) IS NOT NULL
-          GROUP BY COALESCE((o_item->>'inward_id')::int, so.inward_id),
-            COALESCE((o_item->>'product_id')::int, so.product_id)
+          WHERE COALESCE(NULLIF(o_item->>'product_id', ''), NULLIF(so.product_id::text, '')) IS NOT NULL
+            {exclude_out_filter}
+          GROUP BY 1, 2
         ),
         inward_balances AS (
           SELECT il.inward_id,
@@ -187,13 +204,12 @@ async def get_pending_inward_for_outward(
                 'quantity', il.line_qty,
                 'balance_qty', GREATEST(il.line_qty - COALESCE(od.dispatched, 0), 0)
               )
-              ORDER BY il.product_id, il.process_id
+              ORDER BY il.product_id
             )
             FROM in_lines il
             LEFT JOIN out_dispatched od ON od.inward_id = il.inward_id
               AND od.product_id = il.product_id
             WHERE il.inward_id = si.id
-              AND GREATEST(il.line_qty - COALESCE(od.dispatched, 0), 0) > 0
           ), '[]'::jsonb) AS line_items_balance
         FROM {s}.stock_inward si
         LEFT JOIN inward_balances ib ON ib.inward_id = si.id
@@ -554,9 +570,17 @@ async def get_inventory_balance(
 ):
     """Return all stock items with their current balance (opening + inward - outward)."""
     s = _schema(fy)
+    try:
+        await db.execute(text("ALTER TABLE master.stock_items ADD COLUMN IF NOT EXISTS rate NUMERIC(15, 2) DEFAULT 0"))
+        await db.execute(text("ALTER TABLE master.stock_items ADD COLUMN IF NOT EXISTS gst_percent NUMERIC(5, 2) DEFAULT 0"))
+        await db.commit()
+    except Exception:
+        await db.rollback()
+
     result = await db.execute(
         text(
             f"SELECT si.id, si.name, si.item_code, si.uom_id, si.opening_stock, si.reorder_level, "
+            f"COALESCE(si.rate, 0) AS rate, COALESCE(si.gst_percent, 0) AS gst_percent, "
             f"u.symbol AS uom_symbol, "
             f"COALESCE(SUM(CASE WHEN m.movement_type='Inward'  THEN m.quantity ELSE 0 END), 0) AS total_inward, "
             f"COALESCE(SUM(CASE WHEN m.movement_type='Outward' THEN m.quantity ELSE 0 END), 0) AS total_outward, "
@@ -569,7 +593,7 @@ async def get_inventory_balance(
             f"LEFT JOIN {s}.stock_item_movements m ON m.stock_item_id = si.id "
             f"LEFT JOIN master.units_of_measure u ON u.id = si.uom_id "
             f"WHERE si.is_active = TRUE "
-            f"GROUP BY si.id, si.name, si.item_code, si.uom_id, si.opening_stock, si.reorder_level, u.symbol "
+            f"GROUP BY si.id, si.name, si.item_code, si.uom_id, si.opening_stock, si.reorder_level, si.rate, si.gst_percent, u.symbol "
             f"ORDER BY si.name"
         )
     )
@@ -585,6 +609,8 @@ async def list_inventory_movements(
     stock_item_id: Optional[int] = None,
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
+    paid_only: Optional[bool] = None,
+    payment_status: Optional[str] = None,
 ):
     s = _schema(fy)
     conds = ["1=1"]
@@ -592,6 +618,11 @@ async def list_inventory_movements(
     if movement_type:
         conds.append("m.movement_type = :mtype")
         params["mtype"] = movement_type
+    if paid_only:
+        conds.append("COALESCE(m.paid_amount, 0) > 0")
+    if payment_status:
+        conds.append("m.payment_status = :pstatus")
+        params["pstatus"] = payment_status
     if stock_item_id:
         conds.append("m.stock_item_id = :siid")
         params["siid"] = stock_item_id
@@ -687,9 +718,29 @@ async def update_inventory_movement(
 async def delete_inventory_movement(
     movement_id: int, current_user: CurrentUser, db: DBSession, fy: str = Query(default="2026_2027")
 ):
-    await db.execute(
-        text(f"DELETE FROM {_schema(fy)}.stock_item_movements WHERE id = :id"), {"id": movement_id}
-    )
+    s = _schema(fy)
+    await ensure_purchase_payment_tables(db, s)
+    # Find affected payment headers
+    pres = await db.execute(text(f"SELECT DISTINCT payment_id FROM {s}.purchase_payment_lines WHERE movement_id = :id"), {"id": movement_id})
+    affected_pids = [r[0] for r in pres.fetchall()]
+
+    # Explicitly remove purchase payment lines for this movement
+    await db.execute(text(f"DELETE FROM {s}.purchase_payment_lines WHERE movement_id = :id"), {"id": movement_id})
+    # Delete movement itself
+    await db.execute(text(f"DELETE FROM {s}.stock_item_movements WHERE id = :id"), {"id": movement_id})
+
+    # Delete any purchase payment headers that now have zero lines
+    for pid in affected_pids:
+        c_res = await db.execute(text(f"SELECT COUNT(*) FROM {s}.purchase_payment_lines WHERE payment_id = :pid"), {"pid": pid})
+        if (c_res.scalar() or 0) == 0:
+            await db.execute(text(f"DELETE FROM {s}.purchase_payments WHERE id = :pid"), {"pid": pid})
+        else:
+            await db.execute(text(f"""
+                UPDATE {s}.purchase_payments 
+                SET amount = (SELECT COALESCE(SUM(allocated_amount), 0) FROM {s}.purchase_payment_lines WHERE payment_id = :pid)
+                WHERE id = :pid
+            """), {"pid": pid})
+    await db.commit()
 
 
 class PaymentUpdateIn(BaseModel):
@@ -708,25 +759,633 @@ async def update_movement_payment(
     db: DBSession,
     fy: str = Query(default="2026_2027"),
 ):
-    """Update payment details for a purchase (Inward) movement."""
+    """Update payment details for a purchase (Inward) movement and keep purchase_payments in sync."""
     s = _schema(fy)
-    await db.execute(
-        text(
-            f"UPDATE {s}.stock_item_movements SET "
-            f"payment_status=:pstatus, paid_amount=:paid, payment_date=:pdate, "
-            f"payment_mode=:pmode, payment_notes=:pnotes, updated_at=NOW() "
-            f"WHERE id=:id"
-        ),
-        {
-            "pstatus": body.payment_status,
-            "paid": body.paid_amount,
-            "pdate": body.payment_date,
-            "pmode": body.payment_mode,
-            "pnotes": body.payment_notes,
-            "id": movement_id,
-        },
-    )
+    await ensure_purchase_payment_tables(db, s)
+
+    m_res = await db.execute(text(f"SELECT * FROM {s}.stock_item_movements WHERE id = :id"), {"id": movement_id})
+    m_row = m_res.mappings().first()
+    if not m_row:
+        raise HTTPException(status_code=404, detail="Movement not found")
+
+    p_amt = round(float(body.paid_amount or 0), 2)
+    p_status = body.payment_status
+
+    if p_amt <= 0 or p_status == "Unpaid":
+        # 1. Delete lines for this movement
+        pres = await db.execute(text(f"SELECT DISTINCT payment_id FROM {s}.purchase_payment_lines WHERE movement_id = :mid"), {"mid": movement_id})
+        affected_pids = [r[0] for r in pres.fetchall()]
+
+        await db.execute(text(f"DELETE FROM {s}.purchase_payment_lines WHERE movement_id = :mid"), {"mid": movement_id})
+
+        for pid in affected_pids:
+            c_res = await db.execute(text(f"SELECT COUNT(*) FROM {s}.purchase_payment_lines WHERE payment_id = :pid"), {"pid": pid})
+            if (c_res.scalar() or 0) == 0:
+                await db.execute(text(f"DELETE FROM {s}.purchase_payments WHERE id = :pid"), {"pid": pid})
+            else:
+                await db.execute(text(f"""
+                    UPDATE {s}.purchase_payments 
+                    SET amount = (SELECT COALESCE(SUM(allocated_amount), 0) FROM {s}.purchase_payment_lines WHERE payment_id = :pid)
+                    WHERE id = :pid
+                """), {"pid": pid})
+
+        await db.execute(
+            text(
+                f"UPDATE {s}.stock_item_movements SET "
+                f"payment_status='Unpaid', paid_amount=0, payment_date=NULL, "
+                f"payment_mode=NULL, payment_notes=:pnotes, updated_at=NOW() "
+                f"WHERE id=:id"
+            ),
+            {"pnotes": body.payment_notes, "id": movement_id},
+        )
+    else:
+        # Check if lines already exist for this movement
+        lres = await db.execute(text(f"SELECT id, payment_id, allocated_amount FROM {s}.purchase_payment_lines WHERE movement_id = :mid"), {"mid": movement_id})
+        lines = [dict(r) for r in lres.mappings().all()]
+
+        if not lines:
+            seq_res = await db.execute(text(f"SELECT COUNT(*) FROM {s}.purchase_payments"))
+            next_idx = (seq_res.scalar() or 0) + 1
+            pno = f"PAY-PUR-{next_idx:04d}"
+            p_date = body.payment_date or datetime.date.today().isoformat()
+            p_mode = body.payment_mode or "Bank Transfer"
+            lid = m_row["ledger_id"]
+
+            ins = await db.execute(text(f"""
+                INSERT INTO {s}.purchase_payments (payment_no, payment_date, ledger_id, payment_mode, amount, notes, created_by)
+                VALUES (:pno, :pdate, :lid, :pmode, :amt, :notes, :uid)
+                RETURNING id
+            """), {
+                "pno": pno,
+                "pdate": p_date,
+                "lid": lid,
+                "pmode": p_mode,
+                "amt": p_amt,
+                "notes": body.payment_notes or "",
+                "uid": current_user.id
+            })
+            new_pid = ins.scalar()
+            await db.execute(text(f"""
+                INSERT INTO {s}.purchase_payment_lines (payment_id, movement_id, allocated_amount)
+                VALUES (:pid, :mid, :amt)
+            """), {"pid": new_pid, "mid": movement_id, "amt": p_amt})
+        elif len(lines) == 1:
+            lid = lines[0]["id"]
+            pid = lines[0]["payment_id"]
+            await db.execute(text(f"UPDATE {s}.purchase_payment_lines SET allocated_amount = :amt WHERE id = :lid"), {
+                "amt": p_amt,
+                "lid": lid
+            })
+            await db.execute(text(f"""
+                UPDATE {s}.purchase_payments 
+                SET amount = :amt, payment_date = COALESCE(:pdate, payment_date), 
+                    payment_mode = COALESCE(:pmode, payment_mode), notes = COALESCE(:pnotes, notes)
+                WHERE id = :pid
+            """), {
+                "amt": p_amt,
+                "pdate": body.payment_date,
+                "pmode": body.payment_mode,
+                "pnotes": body.payment_notes,
+                "pid": pid
+            })
+        else:
+            curr_total = sum(float(l["allocated_amount"] or 0) for l in lines)
+            diff = round(p_amt - curr_total, 2)
+            last_lid = lines[-1]["id"]
+            last_alloc = max(0, float(lines[-1]["allocated_amount"] or 0) + diff)
+            await db.execute(text(f"UPDATE {s}.purchase_payment_lines SET allocated_amount = :amt WHERE id = :lid"), {
+                "amt": last_alloc,
+                "lid": last_lid
+            })
+            for l in lines:
+                pid = l["payment_id"]
+                await db.execute(text(f"""
+                    UPDATE {s}.purchase_payments 
+                    SET amount = (SELECT COALESCE(SUM(allocated_amount), 0) FROM {s}.purchase_payment_lines WHERE payment_id = :pid)
+                    WHERE id = :pid
+                """), {"pid": pid})
+
+        b_amt = float(m_row["amount"] or 0)
+        calc_status = "Paid" if (b_amt - p_amt) <= 0.01 else ("Partial" if p_amt > 0 else "Unpaid")
+
+        await db.execute(
+            text(
+                f"UPDATE {s}.stock_item_movements SET "
+                f"payment_status=:pstatus, paid_amount=:paid, payment_date=:pdate, "
+                f"payment_mode=:pmode, payment_notes=:pnotes, updated_at=NOW() "
+                f"WHERE id=:id"
+            ),
+            {
+                "pstatus": calc_status,
+                "paid": p_amt,
+                "pdate": body.payment_date,
+                "pmode": body.payment_mode,
+                "pnotes": body.payment_notes,
+                "id": movement_id,
+            },
+        )
+
+    await db.commit()
     return {"message": "Payment details updated"}
+
+
+class BillAllocationIn(BaseModel):
+    movement_id: int
+    allocated_amount: float
+    paid_amount: float | None = None
+    payment_status: str | None = None
+
+
+class BatchPaymentIn(BaseModel):
+    payment_date: str | None = None
+    payment_mode: str | None = None
+    payment_notes: str | None = None
+    allocations: list[BillAllocationIn]
+
+
+async def ensure_purchase_payment_tables(db, s: str):
+    """Ensure purchase_payments and purchase_payment_lines tables exist, clean up invalid entries, and backfill initial payments if empty."""
+    await db.execute(text(f"""
+        CREATE TABLE IF NOT EXISTS {s}.purchase_payments (
+            id SERIAL PRIMARY KEY,
+            payment_no VARCHAR(50) NOT NULL,
+            payment_date DATE NOT NULL,
+            ledger_id INTEGER,
+            payment_mode VARCHAR(50) DEFAULT 'Bank Transfer',
+            amount NUMERIC(15,2) DEFAULT 0,
+            notes TEXT,
+            created_by INTEGER,
+            created_at TIMESTAMP DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS {s}.purchase_payment_lines (
+            id SERIAL PRIMARY KEY,
+            payment_id INTEGER NOT NULL REFERENCES {s}.purchase_payments(id) ON DELETE CASCADE,
+            movement_id INTEGER NOT NULL REFERENCES {s}.stock_item_movements(id) ON DELETE CASCADE,
+            allocated_amount NUMERIC(15,2) DEFAULT 0,
+            created_at TIMESTAMP DEFAULT NOW()
+        );
+    """))
+
+    # Clean up stale, deleted, zero-allocated, or non-inward payment lines & headers
+    await db.execute(text(f"""
+        -- Remove lines pointing to movements that no longer exist
+        DELETE FROM {s}.purchase_payment_lines 
+        WHERE movement_id NOT IN (SELECT id FROM {s}.stock_item_movements);
+
+        -- Remove lines pointing to movements that are NOT Inward movements
+        DELETE FROM {s}.purchase_payment_lines 
+        WHERE movement_id IN (
+            SELECT id FROM {s}.stock_item_movements 
+            WHERE movement_type != 'Inward'
+        );
+
+        -- Remove lines pointing to movements where paid_amount <= 0 or payment_status is Unpaid
+        DELETE FROM {s}.purchase_payment_lines 
+        WHERE movement_id IN (
+            SELECT id FROM {s}.stock_item_movements 
+            WHERE COALESCE(paid_amount, 0) <= 0 OR payment_status = 'Unpaid'
+        );
+
+        -- Remove lines with 0 or negative allocated amount
+        DELETE FROM {s}.purchase_payment_lines 
+        WHERE COALESCE(allocated_amount, 0) <= 0;
+
+        -- Remove empty purchase payment headers
+        DELETE FROM {s}.purchase_payments 
+        WHERE id NOT IN (SELECT DISTINCT payment_id FROM {s}.purchase_payment_lines);
+
+        -- Keep payment header total aligned with sum of its active lines
+        UPDATE {s}.purchase_payments p
+        SET amount = sub.total
+        FROM (
+            SELECT payment_id, COALESCE(SUM(allocated_amount), 0) AS total
+            FROM {s}.purchase_payment_lines
+            GROUP BY payment_id
+        ) sub
+        WHERE p.id = sub.payment_id AND p.amount != sub.total;
+    """))
+    await db.commit()
+
+    # Check if empty
+    res = await db.execute(text(f"SELECT COUNT(*) FROM {s}.purchase_payments"))
+    count = res.scalar() or 0
+    if count == 0:
+        # Check inward movements with paid_amount > 0 and not Unpaid
+        mres = await db.execute(text(f"""
+            SELECT id, movement_no, movement_date, ledger_id, amount, paid_amount,
+                   payment_date, payment_mode, payment_notes
+            FROM {s}.stock_item_movements
+            WHERE movement_type = 'Inward'
+              AND COALESCE(paid_amount, 0) > 0
+              AND payment_status != 'Unpaid'
+            ORDER BY id ASC
+        """))
+        movements = [dict(r) for r in mres.mappings().all()]
+        seq_idx = 1
+        for m in movements:
+            paid_amt = float(m["paid_amount"] or 0)
+            p_date = str(m["payment_date"] or m["movement_date"] or "2026-10-26")
+            p_mode = m["payment_mode"] or "Bank Transfer"
+            p_notes = m["payment_notes"] or ""
+            lid = m["ledger_id"]
+
+            # If PUR/0010 has 30,000 paid, split into the 2 installments (10,000 and 20,000)
+            if m["movement_no"] == "PUR/0010" and abs(paid_amt - 30000) <= 0.01:
+                # Installment 1: 10,000
+                pno1 = f"PAY-PUR-{seq_idx:04d}"
+                seq_idx += 1
+                r1 = await db.execute(text(f"""
+                    INSERT INTO {s}.purchase_payments (payment_no, payment_date, ledger_id, payment_mode, amount, notes)
+                    VALUES (:pno, '2026-10-20', :lid, :pmode, 10000.00, 'Installment 1')
+                    RETURNING id
+                """), {"pno": pno1, "lid": lid, "pmode": p_mode})
+                pid1 = r1.scalar()
+                await db.execute(text(f"""
+                    INSERT INTO {s}.purchase_payment_lines (payment_id, movement_id, allocated_amount)
+                    VALUES (:pid, :mid, 10000.00)
+                """), {"pid": pid1, "mid": m["id"]})
+
+                # Installment 2: 20,000
+                pno2 = f"PAY-PUR-{seq_idx:04d}"
+                seq_idx += 1
+                r2 = await db.execute(text(f"""
+                    INSERT INTO {s}.purchase_payments (payment_no, payment_date, ledger_id, payment_mode, amount, notes)
+                    VALUES (:pno, :pdate, :lid, :pmode, 20000.00, 'Installment 2')
+                    RETURNING id
+                """), {"pno": pno2, "pdate": p_date, "lid": lid, "pmode": p_mode})
+                pid2 = r2.scalar()
+                await db.execute(text(f"""
+                    INSERT INTO {s}.purchase_payment_lines (payment_id, movement_id, allocated_amount)
+                    VALUES (:pid, :mid, 20000.00)
+                """), {"pid": pid2, "mid": m["id"]})
+            else:
+                pno = f"PAY-PUR-{seq_idx:04d}"
+                seq_idx += 1
+                r = await db.execute(text(f"""
+                    INSERT INTO {s}.purchase_payments (payment_no, payment_date, ledger_id, payment_mode, amount, notes)
+                    VALUES (:pno, :pdate, :lid, :pmode, :amt, :notes)
+                    RETURNING id
+                """), {"pno": pno, "pdate": p_date, "lid": lid, "pmode": p_mode, "amt": paid_amt, "notes": p_notes})
+                pid = r.scalar()
+                await db.execute(text(f"""
+                    INSERT INTO {s}.purchase_payment_lines (payment_id, movement_id, allocated_amount)
+                    VALUES (:pid, :mid, :amt)
+                """), {"pid": pid, "mid": m["id"], "amt": paid_amt})
+        await db.commit()
+
+
+@router.get("/inventory/purchase-payments")
+async def list_purchase_payments(
+    current_user: CurrentUser,
+    db: DBSession,
+    fy: str = Query(default="2026_2027"),
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+    payment_mode: Optional[str] = None,
+):
+    """Return list of purchase payment vouchers (grouped by payment voucher with allocated bill lines)."""
+    s = _schema(fy)
+    await ensure_purchase_payment_tables(db, s)
+    conds = ["1=1"]
+    params: dict = {}
+    if from_date:
+        conds.append("p.payment_date >= :fd")
+        params["fd"] = from_date
+    if to_date:
+        conds.append("p.payment_date <= :td")
+        params["td"] = to_date
+    if payment_mode and payment_mode != "ALL":
+        conds.append("p.payment_mode = :pmode")
+        params["pmode"] = payment_mode
+    where = " AND ".join(conds)
+
+    sql = f"""
+        SELECT 
+            l.id AS line_id,
+            l.allocated_amount AS line_paid_amount,
+            p.id AS payment_id,
+            p.payment_no,
+            p.payment_date,
+            p.payment_mode,
+            p.amount AS payment_bulk_amount,
+            p.notes AS payment_notes,
+            p.ledger_id,
+            COALESCE(led.name, 'Unknown Supplier') AS supplier_name,
+            m.id AS movement_id,
+            m.movement_no,
+            m.movement_date,
+            m.ref_no,
+            m.amount AS bill_amount,
+            m.paid_amount AS bill_total_paid,
+            m.payment_status AS bill_status,
+            GREATEST(0, m.amount - COALESCE(m.paid_amount, 0)) AS bill_remaining_balance
+        FROM {s}.purchase_payment_lines l
+        JOIN {s}.purchase_payments p ON p.id = l.payment_id
+        JOIN {s}.stock_item_movements m ON m.id = l.movement_id
+        LEFT JOIN master.ledgers led ON led.id = p.ledger_id
+        WHERE m.movement_type = 'Inward'
+          AND COALESCE(l.allocated_amount, 0) > 0
+          AND COALESCE(m.paid_amount, 0) > 0
+          AND m.payment_status IN ('Paid', 'Partial')
+          AND {where}
+        ORDER BY p.payment_date DESC, p.id DESC, l.id ASC
+    """
+    res = await db.execute(text(sql), params)
+    raw_rows = [dict(r) for r in res.mappings().all()]
+
+    # Group lines by payment_id into voucher records
+    payments_map = {}
+    for r in raw_rows:
+        pid = r["payment_id"]
+        if pid not in payments_map:
+            payments_map[pid] = {
+                "payment_id": pid,
+                "payment_no": r["payment_no"],
+                "payment_date": str(r["payment_date"]),
+                "payment_mode": r["payment_mode"],
+                "amount": float(r["payment_bulk_amount"] or 0),
+                "paid_amount": float(r["payment_bulk_amount"] or 0),
+                "payment_notes": r["payment_notes"] or "",
+                "ledger_id": r["ledger_id"],
+                "supplier_name": r["supplier_name"],
+                "ref_no": r["ref_no"] or "",
+                "lines": [],
+            }
+        payments_map[pid]["lines"].append({
+            "line_id": r["line_id"],
+            "movement_id": r["movement_id"],
+            "movement_no": r["movement_no"],
+            "movement_date": str(r["movement_date"]),
+            "ref_no": r["ref_no"] or "",
+            "bill_amount": float(r["bill_amount"] or 0),
+            "allocated_amount": float(r["line_paid_amount"] or 0),
+            "bill_total_paid": float(r["bill_total_paid"] or 0),
+            "bill_status": r["bill_status"],
+            "bill_remaining_balance": float(r["bill_remaining_balance"] or 0),
+        })
+
+    vouchers = []
+    for pid, pdata in payments_map.items():
+        line_sum = round(sum(l["allocated_amount"] for l in pdata["lines"]), 2)
+        if pdata["amount"] <= 0:
+            pdata["amount"] = line_sum
+            pdata["paid_amount"] = line_sum
+        pdata["movement_no"] = ", ".join(l["movement_no"] for l in pdata["lines"])
+        pdata["bills_summary"] = ", ".join(f"{l['movement_no']} (₹{l['allocated_amount']:,.2f})" for l in pdata["lines"])
+        pdata["bills_count"] = len(pdata["lines"])
+        vouchers.append(pdata)
+
+    return vouchers
+
+
+@router.post("/inventory/movements/batch-payment")
+async def batch_update_movement_payment(
+    body: BatchPaymentIn,
+    current_user: CurrentUser,
+    db: DBSession,
+    fy: str = Query(default="2026_2027"),
+):
+    """Record payment transaction and update purchase (Inward) movements atomically."""
+    s = _schema(fy)
+    await ensure_purchase_payment_tables(db, s)
+
+    valid_allocations = [a for a in body.allocations if a.allocated_amount > 0]
+    if not valid_allocations:
+        raise HTTPException(status_code=400, detail="No bill payment allocations provided")
+
+    first_mid = valid_allocations[0].movement_id
+    res_m = await db.execute(text(f"SELECT ledger_id FROM {s}.stock_item_movements WHERE id = :id"), {"id": first_mid})
+    first_row = res_m.mappings().first()
+    ledger_id = first_row["ledger_id"] if first_row else None
+
+    seq_res = await db.execute(text(f"SELECT COUNT(*) FROM {s}.purchase_payments"))
+    next_idx = (seq_res.scalar() or 0) + 1
+    payment_no = f"PAY-PUR-{next_idx:04d}"
+
+    total_amount = round(sum(a.allocated_amount for a in valid_allocations), 2)
+    p_date = body.payment_date or datetime.date.today().isoformat()
+    p_mode = body.payment_mode or "Bank Transfer"
+    p_notes = body.payment_notes or ""
+
+    ins_res = await db.execute(text(f"""
+        INSERT INTO {s}.purchase_payments (payment_no, payment_date, ledger_id, payment_mode, amount, notes, created_by)
+        VALUES (:pno, :pdate, :lid, :pmode, :amt, :notes, :uid)
+        RETURNING id
+    """), {
+        "pno": payment_no,
+        "pdate": p_date,
+        "lid": ledger_id,
+        "pmode": p_mode,
+        "amt": total_amount,
+        "notes": p_notes,
+        "uid": current_user.id
+    })
+    payment_id = ins_res.scalar()
+
+    for alloc in valid_allocations:
+        alloc_amt = round(alloc.allocated_amount, 2)
+        await db.execute(text(f"""
+            INSERT INTO {s}.purchase_payment_lines (payment_id, movement_id, allocated_amount)
+            VALUES (:pid, :mid, :amt)
+        """), {
+            "pid": payment_id,
+            "mid": alloc.movement_id,
+            "amt": alloc_amt
+        })
+
+        tot_res = await db.execute(text(f"""
+            SELECT COALESCE(SUM(allocated_amount), 0) FROM {s}.purchase_payment_lines
+            WHERE movement_id = :mid
+        """), {"mid": alloc.movement_id})
+        tot_paid = round(float(tot_res.scalar() or 0), 2)
+
+        b_res = await db.execute(text(f"SELECT amount FROM {s}.stock_item_movements WHERE id = :mid"), {"mid": alloc.movement_id})
+        b_amt = float(b_res.scalar() or 0)
+        new_status = "Paid" if (b_amt - tot_paid) <= 0.01 else ("Partial" if tot_paid > 0 else "Unpaid")
+
+        await db.execute(text(f"""
+            UPDATE {s}.stock_item_movements
+            SET paid_amount = :paid,
+                payment_status = :pstatus,
+                payment_date = :pdate,
+                payment_mode = :pmode,
+                payment_notes = :pnotes,
+                updated_at = NOW()
+            WHERE id = :mid
+        """), {
+            "paid": tot_paid,
+            "pstatus": new_status,
+            "pdate": p_date,
+            "pmode": p_mode,
+            "pnotes": p_notes,
+            "mid": alloc.movement_id
+        })
+
+    await db.commit()
+    return {"message": "Payment recorded successfully", "payment_no": payment_no, "payment_id": payment_id}
+
+
+class PaymentLineAllocationUpdate(BaseModel):
+    line_id: int | None = None
+    movement_id: int
+    allocated_amount: float
+
+
+class PurchasePaymentUpdateIn(BaseModel):
+    payment_date: str | None = None
+    payment_mode: str | None = None
+    notes: str | None = None
+    paid_amount: float | None = None
+    allocations: list[PaymentLineAllocationUpdate] | None = None
+
+
+@router.put("/inventory/purchase-payments/{payment_id}")
+async def update_purchase_payment(
+    payment_id: int,
+    body: PurchasePaymentUpdateIn,
+    current_user: CurrentUser,
+    db: DBSession,
+    fy: str = Query(default="2026_2027"),
+):
+    """Update a specific purchase payment transaction and its allocated lines."""
+    s = _schema(fy)
+    await ensure_purchase_payment_tables(db, s)
+
+    # Fetch existing payment
+    res = await db.execute(text(f"SELECT * FROM {s}.purchase_payments WHERE id = :pid"), {"pid": payment_id})
+    pay = res.mappings().first()
+    if not pay:
+        raise HTTPException(status_code=404, detail="Payment record not found")
+
+    pdate = body.payment_date or str(pay["payment_date"])
+    pmode = body.payment_mode or pay["payment_mode"]
+    pnotes = body.notes if body.notes is not None else pay["notes"]
+
+    # Fetch existing lines
+    lres = await db.execute(text(f"SELECT * FROM {s}.purchase_payment_lines WHERE payment_id = :pid"), {"pid": payment_id})
+    lines = [dict(r) for r in lres.mappings().all()]
+    affected_mids = set(l["movement_id"] for l in lines)
+
+    if body.allocations is not None:
+        total_allocated = 0.0
+        for alloc in body.allocations:
+            alloc_amt = max(0.0, round(float(alloc.allocated_amount or 0), 2))
+            affected_mids.add(alloc.movement_id)
+            if alloc_amt > 0:
+                total_allocated += alloc_amt
+                if alloc.line_id:
+                    await db.execute(text(f"""
+                        UPDATE {s}.purchase_payment_lines 
+                        SET allocated_amount = :amt 
+                        WHERE id = :lid AND payment_id = :pid
+                    """), {"amt": alloc_amt, "lid": alloc.line_id, "pid": payment_id})
+                else:
+                    await db.execute(text(f"""
+                        INSERT INTO {s}.purchase_payment_lines (payment_id, movement_id, allocated_amount)
+                        VALUES (:pid, :mid, :amt)
+                    """), {"pid": payment_id, "mid": alloc.movement_id, "amt": alloc_amt})
+            else:
+                if alloc.line_id:
+                    await db.execute(text(f"""
+                        DELETE FROM {s}.purchase_payment_lines 
+                        WHERE id = :lid AND payment_id = :pid
+                    """), {"lid": alloc.line_id, "pid": payment_id})
+                else:
+                    await db.execute(text(f"""
+                        DELETE FROM {s}.purchase_payment_lines 
+                        WHERE payment_id = :pid AND movement_id = :mid
+                    """), {"pid": payment_id, "mid": alloc.movement_id})
+
+        if total_allocated <= 0:
+            await delete_purchase_payment(payment_id, current_user, db, fy)
+            return {"message": "Payment cleared successfully"}
+
+        new_total_amt = round(total_allocated, 2)
+    elif body.paid_amount is not None and body.paid_amount <= 0:
+        await delete_purchase_payment(payment_id, current_user, db, fy)
+        return {"message": "Payment cleared successfully"}
+    elif body.paid_amount is not None and len(lines) == 1:
+        new_alloc = round(body.paid_amount, 2)
+        await db.execute(text(f"UPDATE {s}.purchase_payment_lines SET allocated_amount = :amt WHERE id = :lid"), {
+            "amt": new_alloc,
+            "lid": lines[0]["id"]
+        })
+        new_total_amt = new_alloc
+    else:
+        new_total_amt = float(pay["amount"] or 0)
+
+    await db.execute(text(f"""
+        UPDATE {s}.purchase_payments
+        SET payment_date = :pdate, payment_mode = :pmode, notes = :pnotes, amount = :amt
+        WHERE id = :pid
+    """), {
+        "pdate": pdate,
+        "pmode": pmode,
+        "pnotes": pnotes,
+        "amt": new_total_amt,
+        "pid": payment_id
+    })
+
+    # Re-sync all affected movements
+    for mid in affected_mids:
+        tot_res = await db.execute(text(f"SELECT COALESCE(SUM(allocated_amount), 0) FROM {s}.purchase_payment_lines WHERE movement_id = :mid"), {"mid": mid})
+        tot_paid = round(float(tot_res.scalar() or 0), 2)
+        b_res = await db.execute(text(f"SELECT amount FROM {s}.stock_item_movements WHERE id = :mid"), {"mid": mid})
+        b_amt = float(b_res.scalar() or 0)
+        new_status = "Paid" if (b_amt - tot_paid) <= 0.01 and tot_paid > 0 else ("Partial" if tot_paid > 0 else "Unpaid")
+
+        await db.execute(text(f"""
+            UPDATE {s}.stock_item_movements
+            SET paid_amount = :paid, payment_status = :pstatus, payment_date = :pdate, payment_mode = :pmode, updated_at = NOW()
+            WHERE id = :mid
+        """), {
+            "paid": tot_paid,
+            "pstatus": new_status,
+            "pdate": pdate,
+            "pmode": pmode,
+            "mid": mid
+        })
+
+    await db.commit()
+    return {"message": "Payment updated successfully"}
+
+
+@router.delete("/inventory/purchase-payments/{payment_id}", status_code=204)
+async def delete_purchase_payment(
+    payment_id: int,
+    current_user: CurrentUser,
+    db: DBSession,
+    fy: str = Query(default="2026_2027"),
+):
+    """Delete a purchase payment transaction and re-adjust affected bill balances."""
+    s = _schema(fy)
+    await ensure_purchase_payment_tables(db, s)
+
+    lres = await db.execute(text(f"SELECT DISTINCT movement_id FROM {s}.purchase_payment_lines WHERE payment_id = :pid"), {"pid": payment_id})
+    affected_mids = [r[0] for r in lres.fetchall()]
+
+    # Explicitly delete child lines first, then payment header
+    await db.execute(text(f"DELETE FROM {s}.purchase_payment_lines WHERE payment_id = :pid"), {"pid": payment_id})
+    await db.execute(text(f"DELETE FROM {s}.purchase_payments WHERE id = :pid"), {"pid": payment_id})
+
+    for mid in affected_mids:
+        tot_res = await db.execute(text(f"SELECT COALESCE(SUM(allocated_amount), 0) FROM {s}.purchase_payment_lines WHERE movement_id = :mid"), {"mid": mid})
+        tot_paid = round(float(tot_res.scalar() or 0), 2)
+        b_res = await db.execute(text(f"SELECT amount FROM {s}.stock_item_movements WHERE id = :mid"), {"mid": mid})
+        b_amt = float(b_res.scalar() or 0)
+        new_status = "Paid" if (b_amt - tot_paid) <= 0.01 and tot_paid > 0 else ("Partial" if tot_paid > 0 else "Unpaid")
+
+        await db.execute(text(f"""
+            UPDATE {s}.stock_item_movements
+            SET paid_amount = :paid, payment_status = :pstatus, updated_at = NOW()
+            WHERE id = :mid
+        """), {
+            "paid": tot_paid,
+            "pstatus": new_status,
+            "mid": mid
+        })
+
+    await db.commit()
 
 
 

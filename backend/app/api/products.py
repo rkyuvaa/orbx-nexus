@@ -46,6 +46,16 @@ class ProductCreate(BaseModel):
     description: str | None = None
     uom_id: int | None = None
     weight: float | None = 0.0
+    is_active: bool = True
+
+
+class ProductUpdate(BaseModel):
+    name: str | None = None
+    product_code: str | None = None
+    description: str | None = None
+    uom_id: int | None = None
+    weight: float | None = 0.0
+    is_active: bool | None = None
 
 
 class ProcessOut(BaseModel):
@@ -108,6 +118,8 @@ class StockItemOut(BaseModel):
     uom_id: int | None = None
     opening_stock: float
     reorder_level: float
+    rate: float | None = 0
+    gst_percent: float | None = 0
     is_active: bool
 
 
@@ -117,6 +129,8 @@ class StockItemCreate(BaseModel):
     uom_id: int | None = None
     opening_stock: float = 0
     reorder_level: float = 0
+    rate: float | None = 0
+    gst_percent: float | None = 0
 
 
 # ──── UoM ────
@@ -160,14 +174,25 @@ async def delete_uom(uom_id: int, current_user: CurrentUser, db: DBSession):
 
 # ──── Stock Items ────
 
+async def ensure_stock_items_columns(db: DBSession):
+    try:
+        await db.execute(text("ALTER TABLE master.stock_items ADD COLUMN IF NOT EXISTS rate NUMERIC(15, 2) DEFAULT 0"))
+        await db.execute(text("ALTER TABLE master.stock_items ADD COLUMN IF NOT EXISTS gst_percent NUMERIC(5, 2) DEFAULT 0"))
+        await db.commit()
+    except Exception:
+        await db.rollback()
+
+
 @router.get("/stock-items", response_model=list[StockItemOut])
 async def list_stock_items(current_user: CurrentUser, db: DBSession):
+    await ensure_stock_items_columns(db)
     result = await db.execute(select(StockItem).order_by(StockItem.name))
     return result.scalars().all()
 
 
 @router.post("/stock-items", response_model=StockItemOut, status_code=201)
 async def create_stock_item(body: StockItemCreate, current_user: CurrentUser, db: DBSession):
+    await ensure_stock_items_columns(db)
     item = StockItem(**body.model_dump())
     db.add(item)
     await db.flush()
@@ -177,6 +202,7 @@ async def create_stock_item(body: StockItemCreate, current_user: CurrentUser, db
 
 @router.put("/stock-items/{item_id}", response_model=StockItemOut)
 async def update_stock_item(item_id: int, body: StockItemCreate, current_user: CurrentUser, db: DBSession):
+    await ensure_stock_items_columns(db)
     result = await db.execute(select(StockItem).where(StockItem.id == item_id))
     item = result.scalar_one_or_none()
     if not item:
@@ -222,12 +248,13 @@ async def product_stock_balance(
                 WHERE inward_date <= :aod AND product_id IS NOT NULL
                   AND jsonb_array_length(COALESCE(items, '[]'::jsonb)) = 0
                 UNION ALL
-                SELECT (item->>'product_id')::int,
-                  (item->>'quantity')::numeric
+                SELECT NULLIF(item->>'product_id', '')::int,
+                  COALESCE(NULLIF(item->>'quantity', ''), '0')::numeric
                 FROM {schema}.stock_inward,
                   jsonb_array_elements(COALESCE(items, '[]'::jsonb)) AS item
                 WHERE inward_date <= :aod
                   AND jsonb_array_length(COALESCE(items, '[]'::jsonb)) > 0
+                  AND NULLIF(item->>'product_id', '') IS NOT NULL
               ) sub GROUP BY product_id
             ), outward_totals AS (
               SELECT product_id, SUM(qty) AS outward_qty FROM (
@@ -236,12 +263,13 @@ async def product_stock_balance(
                 WHERE outward_date <= :aod AND product_id IS NOT NULL
                   AND jsonb_array_length(COALESCE(items, '[]'::jsonb)) = 0
                 UNION ALL
-                SELECT (item->>'product_id')::int,
-                  (item->>'quantity')::numeric
+                SELECT NULLIF(item->>'product_id', '')::int,
+                  COALESCE(NULLIF(item->>'quantity', ''), '0')::numeric
                 FROM {schema}.stock_outward,
                   jsonb_array_elements(COALESCE(items, '[]'::jsonb)) AS item
                 WHERE outward_date <= :aod
                   AND jsonb_array_length(COALESCE(items, '[]'::jsonb)) > 0
+                  AND NULLIF(item->>'product_id', '') IS NOT NULL
               ) sub GROUP BY product_id
             ), adj_totals AS (
               SELECT product_id, SUM(quantity) AS adj_qty
@@ -282,7 +310,31 @@ async def get_product(product_id: int, current_user: CurrentUser, db: DBSession)
 
 @router.post("/", response_model=ProductOut, status_code=201)
 async def create_product(body: ProductCreate, current_user: CurrentUser, db: DBSession):
-    p = Product(**body.model_dump())
+    data = body.model_dump()
+    if "product_code" in data:
+        if not data["product_code"] or not str(data["product_code"]).strip():
+            data["product_code"] = None
+        else:
+            data["product_code"] = str(data["product_code"]).strip()
+            code_exists = await db.execute(
+                select(Product.id).where(Product.product_code == data["product_code"])
+            )
+            if code_exists.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Product code '{data['product_code']}' already exists"
+                )
+
+    if "uom_id" in data and data["uom_id"]:
+        uom_exists = await db.execute(
+            select(UnitOfMeasure.id).where(UnitOfMeasure.id == data["uom_id"])
+        )
+        if not uom_exists.scalar_one_or_none():
+            data["uom_id"] = None
+    elif "uom_id" in data:
+        data["uom_id"] = None
+
+    p = Product(**data)
     db.add(p)
     await db.flush()
     await db.refresh(p)
@@ -290,13 +342,43 @@ async def create_product(body: ProductCreate, current_user: CurrentUser, db: DBS
 
 
 @router.put("/{product_id}", response_model=ProductOut)
-async def update_product(product_id: int, body: ProductCreate, current_user: CurrentUser, db: DBSession):
+async def update_product(product_id: int, body: ProductUpdate, current_user: CurrentUser, db: DBSession):
     result = await db.execute(select(Product).where(Product.id == product_id))
     p = result.scalar_one_or_none()
     if not p:
-        raise HTTPException(status_code=404)
-    for k, v in body.model_dump().items():
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    data = body.model_dump(exclude_unset=True)
+
+    if "product_code" in data:
+        if not data["product_code"] or not str(data["product_code"]).strip():
+            data["product_code"] = None
+        else:
+            data["product_code"] = str(data["product_code"]).strip()
+            code_exists = await db.execute(
+                select(Product.id).where(
+                    Product.product_code == data["product_code"],
+                    Product.id != product_id
+                )
+            )
+            if code_exists.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Product code '{data['product_code']}' already exists"
+                )
+
+    if "uom_id" in data and data["uom_id"]:
+        uom_exists = await db.execute(
+            select(UnitOfMeasure.id).where(UnitOfMeasure.id == data["uom_id"])
+        )
+        if not uom_exists.scalar_one_or_none():
+            data["uom_id"] = None
+    elif "uom_id" in data and not data["uom_id"]:
+        data["uom_id"] = None
+
+    for k, v in data.items():
         setattr(p, k, v)
+
     await db.flush()
     await db.refresh(p)
     return p

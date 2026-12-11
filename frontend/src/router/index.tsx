@@ -8,8 +8,14 @@ import LedgerPage from "../pages/accounts/LedgerPage";
 import { ProductRegisterPage, ProcessRegisterPage, ProcessGroupsPage, RateRegisterPage, UoMPage } from "../pages/process/ProcessInfoPages";
 import { InwardVoucherPage, OutwardVoucherPage } from "../pages/process-voucher/ProcessVoucherPages";
 import LabourBillPage from "../pages/labour-bill/LabourBillPage";
-import { SalaryVoucherPage } from "../pages/payroll/PayrollPages";
-import ContractorAdvancePayment from "../pages/contractor/ContractorAdvancePayment";
+import JobWorkBillPage from "../pages/billing/JobWorkBillPage";
+import {
+  ContractorAdvancePaymentPage, ContractorAdvanceReceiptPage,
+  StaffAdvancePaymentPage, StaffAdvanceReceiptPage,
+  SalaryVoucherPage
+} from "../pages/payroll/PayrollPages";
+import StaffBalancePage from "../pages/payroll/StaffBalancePage";
+import PayrollConfigPage from "../pages/payroll/PayrollConfigPage";
 import {
   PaymentVoucherPage, ReceiptVoucherPage, ContraVoucherPage,
   JournalVoucherPage, PurchaseVoucherPage, MiscExpensesPage
@@ -17,7 +23,8 @@ import {
 import {
   DayBookReport, InwardRegisterReport, OutwardRegisterReport,
   LabourBillRegisterReport, TrialBalanceReport, PendingBillsReport,
-  StockInHandReport, StockSummaryReport, ReceivablesReport
+  StockInHandReport, StockSummaryReport, ReceivablesReport,
+  ItemMovementLedgerReport
 } from "../pages/reports/ReportPages";
 import UserManagementPage from "../pages/admin/UserManagementPage";
 import BiometricsPage from "../pages/admin/BiometricsPage";
@@ -29,10 +36,12 @@ import CompanyPage from "../pages/master/CompanyPage";
 import StockTransferPage from "../pages/inventory/StockTransferPage";
 import DocumentNumberingPage from "../pages/settings/DocumentNumberingPage";
 import ContractorPages from "../pages/contractor/ContractorPages";
+import ContractorBalancePage from "../pages/contractor/ContractorBalancePage";
 import StockItemsPage from "../pages/inventory/StockItemsPage";
 import { InventoryInwardPage, InventoryOutwardPage } from "../pages/inventory/InventoryMovementPages";
 import LocationsPage from "../pages/inventory/LocationsPage";
 import PurchasePayablesPage from "../pages/accounts/PurchasePayablesPage";
+import PurchasePaymentsPage from "../pages/purchase/PurchasePaymentsPage";
 import { useAuthStore } from "../store";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
@@ -77,6 +86,8 @@ export const router = createBrowserRouter([
 
       // Purchase
       { path: "purchase/tools-consumables", element: <InventoryInwardPage /> },
+      { path: "purchase/payables", element: <PurchasePayablesPage /> },
+      { path: "purchase/payments", element: <PurchasePaymentsPage /> },
 
       // Process Info
       { path: "process/products", element: <ProductRegisterPage /> },
@@ -88,18 +99,27 @@ export const router = createBrowserRouter([
       { path: "process-voucher/inward", element: <InwardVoucherPage /> },
       { path: "process-voucher/outward", element: <OutwardVoucherPage /> },
 
-      // Labour Bill
+      // Labour Bill & Billing
       { path: "labour-bill", element: <LabourBillPage /> },
+      { path: "billing/job-work-bill", element: <JobWorkBillPage /> },
+      { path: "billing/job-work-bills", element: <JobWorkBillPage /> },
+      { path: "billing/receivables", element: <ReceivablesReport /> },
 
       // Payroll
-      { path: "payroll/contractors", element: <LedgerPage ledgerType="Contractor" title="Contractor" breadcrumbs={[{ label: "HR and Payroll" }, { label: "Contractor" }]} /> },
+      { path: "payroll/balance", element: <StaffBalancePage /> },
+      { path: "payroll/attendance", element: <BiometricsPage /> },
+      { path: "payroll/advance-payment", element: <StaffAdvancePaymentPage /> },
+      { path: "payroll/advance-receipt", element: <StaffAdvanceReceiptPage /> },
+      { path: "payroll/contractors", element: <LedgerPage ledgerType="Contractor" title="Contractor" breadcrumbs={[{ label: "Contractor Work" }, { label: "Contractor" }]} /> },
       { path: "payroll/salary", element: <SalaryVoucherPage /> },
+      { path: "payroll/config", element: <PayrollConfigPage /> },
 
       // Contractor Voucher
+      { path: "contractor/balance", element: <ContractorBalancePage /> },
       { path: "contractor/rates", element: <ContractorPages type="rates" /> },
       { path: "contractor/job-work", element: <ContractorPages type="job-work" /> },
-      { path: "contractor/advance-payment", element: <ContractorAdvancePayment /> },
-      { path: "contractor/advance-receipt", element: <ContractorAdvancePayment /> },
+      { path: "contractor/advance-payment", element: <ContractorAdvancePaymentPage /> },
+      { path: "contractor/advance-receipt", element: <ContractorAdvanceReceiptPage /> },
       { path: "contractor/payment", element: <ContractorPages type="payment" /> },
 
       // Accounts Voucher
@@ -126,6 +146,7 @@ export const router = createBrowserRouter([
       { path: "reports/monthly", element: <DayBookReport /> },
       { path: "reports/stock-in-hand", element: <StockInHandReport /> },
       { path: "reports/stock-summary", element: <StockSummaryReport /> },
+      { path: "reports/item-movement-ledger", element: <ItemMovementLedgerReport /> },
 
       // Admin
       { path: "admin/users", element: <UserManagementPage /> },

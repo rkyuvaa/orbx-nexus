@@ -10,7 +10,7 @@ import LightMode from "@mui/icons-material/LightMode";
 import DarkMode from "@mui/icons-material/DarkMode";
 import NavigateNext from "@mui/icons-material/NavigateNext";
 import MenuIcon from "@mui/icons-material/Menu";
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { alpha, useTheme } from "@mui/material/styles";
 import { useAuthStore, useUIStore } from "../../store";
@@ -29,7 +29,15 @@ export default function Topbar() {
 
   const logoSrc = themeMode === "dark" ? "/logo-dark.svg" : "/logo-light.svg";
   const isMobile = useMediaQuery("(max-width: 600px)");
-  const sidebarWidth = sidebarOpen ? 240 : (isMobile ? 0 : 64);
+
+  const filteredBreadcrumbs = useMemo(() => {
+    if (!headerState.breadcrumbs) return [];
+    const titleLower = headerState.title ? headerState.title.trim().toLowerCase() : "";
+    return headerState.breadcrumbs.filter((bc) => {
+      if (!bc.label) return false;
+      return bc.label.trim().toLowerCase() !== titleLower;
+    });
+  }, [headerState.breadcrumbs, headerState.title]);
 
   return (
     <AppBar
@@ -57,10 +65,10 @@ export default function Topbar() {
       >
         <Box
           sx={{
-            width: sidebarWidth > 0 ? sidebarWidth - 12 : "auto",
+            width: sidebarOpen ? { xs: "auto", md: 216 } : "auto",
             display: "flex",
             alignItems: "center",
-            gap: 1.5,
+            gap: 1,
             flexShrink: 0,
             transition: (theme) =>
               theme.transitions.create("width", {
@@ -81,33 +89,90 @@ export default function Topbar() {
             <MenuIcon sx={{ fontSize: 20 }} />
           </IconButton>
           {/* Left Section: Logo & Product Branding */}
-          <Box sx={{ display: "flex", alignItems: "center", height: 42 }}>
-            <img src={logoSrc} alt="Logo" style={{ height: "100%", maxHeight: 42 }} />
+          <Box
+            sx={{
+              display: "flex",
+              alignItems: "center",
+              gap: 1,
+              height: 42,
+              cursor: "pointer",
+              userSelect: "none",
+            }}
+            onClick={() => navigate("/")}
+          >
+            <img
+              src={logoSrc}
+              alt="OrbX Logo"
+              style={{
+                height: "100%",
+                maxHeight: 42,
+                width: "auto",
+                objectFit: "contain",
+                display: "block",
+              }}
+            />
+            <Typography
+              component="span"
+              sx={{
+                fontWeight: 700,
+                fontSize: { xs: "1rem", sm: "1.15rem" },
+                letterSpacing: "0.04em",
+                color: (theme) =>
+                  theme.palette.mode === "dark"
+                    ? theme.palette.primary.light
+                    : theme.palette.primary.dark,
+                lineHeight: 1,
+                display: "inline-flex",
+                alignItems: "center",
+                whiteSpace: "nowrap",
+              }}
+            >
+              Nexus
+            </Typography>
           </Box>
         </Box>
 
-        <Divider orientation="vertical" flexItem sx={{ mx: 1, my: 1, borderColor: "divider" }} />
+        <Divider orientation="vertical" flexItem sx={{ my: 1, borderColor: "divider" }} />
 
-        {/* Navigation Breadcrumb (Only Navigation path) */}
-        <Box sx={{ display: "flex", alignItems: "center" }}>
+        {/* Navigation Breadcrumb */}
+        <Box sx={{ display: "flex", alignItems: "center", minWidth: 0, overflow: "hidden" }}>
           <Breadcrumbs
             separator={<NavigateNext sx={{ fontSize: 14, color: "text.disabled" }} />}
-            sx={{ "& .MuiBreadcrumbs-separator": { mx: 0.5 } }}
+            sx={{
+              "& .MuiBreadcrumbs-separator": { mx: 0.75 },
+              "& .MuiBreadcrumbs-ol": { alignItems: "center" },
+            }}
           >
             <Link
               underline="hover"
               color="text.secondary"
-              sx={{ cursor: "pointer", fontSize: "0.75rem", fontWeight: 500 }}
+              sx={{
+                cursor: "pointer",
+                fontSize: "0.825rem",
+                fontWeight: 500,
+                display: "flex",
+                alignItems: "center",
+                lineHeight: 1,
+                "&:hover": { color: "text.primary" },
+              }}
               onClick={() => navigate("/")}
             >
               Home
             </Link>
-            {headerState.breadcrumbs?.map((bc) => (
+            {filteredBreadcrumbs.map((bc) => (
               <Link
                 key={bc.label}
                 underline="hover"
                 color="text.secondary"
-                sx={{ cursor: "pointer", fontSize: "0.75rem", fontWeight: 500 }}
+                sx={{
+                  cursor: "pointer",
+                  fontSize: "0.825rem",
+                  fontWeight: 500,
+                  display: "flex",
+                  alignItems: "center",
+                  lineHeight: 1,
+                  "&:hover": { color: "text.primary" },
+                }}
                 onClick={() => bc.path && navigate(bc.path)}
               >
                 {bc.label}
@@ -116,7 +181,14 @@ export default function Topbar() {
             {headerState.title && (
               <Typography
                 color="text.primary"
-                sx={{ fontSize: "15px", fontWeight: 700 }}
+                sx={{
+                  fontSize: "0.875rem",
+                  fontWeight: 700,
+                  whiteSpace: "nowrap",
+                  display: "flex",
+                  alignItems: "center",
+                  lineHeight: 1,
+                }}
               >
                 {headerState.title}
               </Typography>

@@ -49,6 +49,8 @@ services:
       - ACCESS_TOKEN_EXPIRE_MINUTES=480
       - PROJECT_NAME=OrbX Nexus ERP
       - API_V1_STR=/api/v1
+    volumes:
+      - ./backend/backups:/app/backups
 
   frontend:
     build: ./frontend
@@ -57,7 +59,9 @@ services:
     depends_on:
       - backend
     ports:
-      - "8081:80"
+      - "8090:8090"
+    volumes:
+      - /etc/letsencrypt:/etc/letsencrypt:ro
 
 volumes:
   orbx_nexus_postgres_data:

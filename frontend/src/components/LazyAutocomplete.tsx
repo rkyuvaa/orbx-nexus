@@ -4,11 +4,11 @@ import { Autocomplete, AutocompleteProps } from "@mui/material";
 export function LazyAutocomplete<T>(
   props: Omit<AutocompleteProps<T, false, false, false>, "options"> & { options: T[] }
 ) {
-  const { options, value, ...rest } = props;
+  const { options = [], value = null, isOptionEqualToValue, ...rest } = props;
   const [open, setOpen] = useState(false);
   const [inputValue, setInputValue] = useState("");
 
-  const activeOptions = open
+  const activeOptions = (open || (inputValue && inputValue.trim() !== ""))
     ? options
     : (value ? [value] : []);
 
@@ -36,7 +36,18 @@ export function LazyAutocomplete<T>(
 
   return (
     <Autocomplete
-      {...rest}
+      openOnFocus
+      isOptionEqualToValue={
+        isOptionEqualToValue ||
+        ((option: any, val: any) => {
+          if (!option || !val) return option === val;
+          if (typeof option === "object" && typeof val === "object" && "id" in option && "id" in val) {
+            return String(option.id) === String(val.id);
+          }
+          return option === val;
+        })
+      }
+      options={activeOptions}
       value={value}
       open={open}
       onOpen={(e) => {
@@ -55,7 +66,7 @@ export function LazyAutocomplete<T>(
         }
         if (rest.onInputChange) rest.onInputChange(e, val, reason);
       }}
-      options={activeOptions}
+      {...rest}
     />
   );
 }

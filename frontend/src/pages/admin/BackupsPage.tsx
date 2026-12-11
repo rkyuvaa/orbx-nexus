@@ -15,6 +15,7 @@ import api from "../../api/client";
 import PageHeader from "../../components/PageHeader";
 import OrbxGrid from "../../components/tables/OrbxGrid";
 import { alpha } from "@mui/material/styles";
+import { formatDateTime } from "../../utils/format";
 
 const ACCENT = "#00a86b";
 
@@ -65,7 +66,9 @@ export default function BackupsPage() {
       setRestoring(true);
       setError(null);
       setSuccessMsg(null);
-      return api.post(`/backups/restore/${filename}`);
+      return api.post(`/backups/restore/${filename}`, null, {
+        timeout: 600000,
+      });
     },
     onSuccess: (_, filename) => {
       setRestoring(false);
@@ -88,6 +91,7 @@ export default function BackupsPage() {
       formData.append("file", file);
       return api.post("/backups/upload-restore", formData, {
         headers: { "Content-Type": "multipart/form-data" },
+        timeout: 600000,
       });
     },
     onSuccess: () => {
@@ -133,7 +137,7 @@ export default function BackupsPage() {
       field: "created_at",
       headerName: "Created At",
       width: 180,
-      valueFormatter: (p) => new Date(p.value).toLocaleString(),
+      valueFormatter: (p) => formatDateTime(p.value),
     },
     {
       field: "size_bytes",
@@ -259,7 +263,15 @@ export default function BackupsPage() {
         </CardContent>
       </Card>
 
-      <OrbxGrid rowData={backups} columnDefs={colDefs} loading={isLoading} height={420} />
+      <OrbxGrid
+        rowData={backups}
+        columnDefs={colDefs}
+        loading={isLoading}
+        height={420}
+        onBulkDelete={async (rows) => {
+          await Promise.all(rows.map((r) => deleteMutation.mutateAsync(r.filename)));
+        }}
+      />
 
       {/* Restore Confirmation Dialog */}
       <Dialog open={Boolean(selectedBackupToRestore)} onClose={() => setSelectedBackupToRestore(null)}>

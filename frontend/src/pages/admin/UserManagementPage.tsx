@@ -9,6 +9,7 @@ import Add from "@mui/icons-material/Add";
 import Edit from "@mui/icons-material/Edit";
 import Refresh from "@mui/icons-material/Refresh";
 import LockOutlined from "@mui/icons-material/LockOutlined";
+import Delete from "@mui/icons-material/Delete";
 import { useForm } from "react-hook-form";
 import { ColDef } from "../../components/tables/OrbxGrid";
 import api from "../../api/client";
@@ -39,6 +40,11 @@ export default function UserManagementPage() {
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["users"] }); setOpen(false); },
   });
 
+  const deleteMutation = useMutation({
+    mutationFn: (id: number) => api.delete(`/auth/users/${id}`),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["users"] }),
+  });
+
   const permMutation = useMutation({
     mutationFn: (data: any[]) => api.put(`/auth/users/${selectedUser.id}/permissions`, data),
     onSuccess: () => setPermOpen(false),
@@ -67,11 +73,41 @@ export default function UserManagementPage() {
     { field: "full_name", headerName: "Full Name", flex: 1 },
     { field: "email", headerName: "Email", flex: 1 },
     { field: "role", headerName: "Role", width: 100, cellRenderer: (p: any) => <Chip label={p.value} size="small" color={p.value === "Admin" ? "warning" : "default"} sx={{ fontSize: "0.7rem" }} /> },
-    { field: "is_active", headerName: "Active", width: 90, cellRenderer: (p: any) => <Chip label={p.value ? "Active" : "Inactive"} size="small" color={p.value ? "success" : "error"} sx={{ fontSize: "0.7rem" }} /> },
-    { headerName: "Actions", width: 150, sortable: false, filter: false, cellRenderer: (p: any) => (
+    {
+      field: "is_active",
+      headerName: "Status",
+      width: 130,
+      cellRenderer: (p: any) => {
+        const active = p.data?.is_active ?? true;
+        return (
+          <Box onClick={(e) => e.stopPropagation()} sx={{ display: "flex", alignItems: "center", gap: 0.5, height: "100%" }}>
+            <Switch
+              size="small"
+              checked={active}
+              onChange={async (e) => {
+                e.stopPropagation();
+                const newStatus = e.target.checked;
+                try {
+                  await api.put(`/auth/users/${p.data.id}`, { is_active: newStatus });
+                  qc.invalidateQueries({ queryKey: ["users"] });
+                } catch (err: any) {
+                  alert(err?.response?.data?.detail || "Failed to update user status");
+                }
+              }}
+              color="success"
+            />
+            <Typography variant="caption" sx={{ fontWeight: 600, color: active ? "success.main" : "text.secondary", fontSize: "0.75rem" }}>
+              {active ? "Active" : "Inactive"}
+            </Typography>
+          </Box>
+        );
+      }
+    },
+    { headerName: "Actions", width: 170, sortable: false, filter: false, cellRenderer: (p: any) => (
       <Box sx={{ display: "flex", gap: 0.5, alignItems: "center", height: "100%" }}>
         <Tooltip title="Edit"><IconButton size="small" onClick={() => { setEditing(p.data); reset({ ...p.data, password: "" }); setOpen(true); }}><Edit fontSize="small" /></IconButton></Tooltip>
         <Tooltip title="Permissions"><Button size="small" startIcon={<LockOutlined />} onClick={() => handleOpenPerm(p.data)} sx={{ fontSize: "0.7rem" }}>Perms</Button></Tooltip>
+        <Tooltip title="Delete"><IconButton size="small" color="error" onClick={() => { if (window.confirm(`Delete user "${p.data.username}"?`)) deleteMutation.mutate(p.data.id); }}><Delete fontSize="small" /></IconButton></Tooltip>
       </Box>
     )},
   ];
@@ -85,6 +121,13 @@ export default function UserManagementPage() {
         loading={isLoading}
         height={400}
         onRefresh={refetch}
+        onBulkDelete={async (rows) => {
+          await Promise.all(rows.map((r) => deleteMutation.mutateAsync(r.id)));
+        }}
+        onBulkStatusChange={async (rows, is_active) => {
+          await Promise.all(rows.map((r) => api.put(`/auth/users/${r.id}`, { ...r, is_active })));
+          refetch();
+        }}
         onAdd={() => { setEditing(null); reset({ username: "", password: "", full_name: "", email: "", role: "User" }); setOpen(true); }}
         addLabel="Add User"
       />

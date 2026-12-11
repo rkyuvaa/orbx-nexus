@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useEffect } from "react";
 import {
   Box, Card, TextField, InputAdornment, Button, IconButton, Tooltip, useTheme,
   Table, TableHead, TableBody, TableRow, TableCell, TableContainer, TablePagination,
-  TableSortLabel, Paper, LinearProgress, Typography, TableFooter
+  TableSortLabel, Paper, LinearProgress, Typography, TableFooter, Checkbox, Chip,
+  Dialog, DialogTitle, DialogContent, DialogActions, Alert
 } from "@mui/material";
 import Search from "@mui/icons-material/Search";
 import Download from "@mui/icons-material/Download";
@@ -12,8 +13,14 @@ import FilterList from "@mui/icons-material/FilterList";
 import Print from "@mui/icons-material/Print";
 import Visibility from "@mui/icons-material/Visibility";
 import PictureAsPdf from "@mui/icons-material/PictureAsPdf";
-import { useUIStore } from "../../store";
-import { getPageSizeCSS } from "../../utils/printStyles";
+import SelectAll from "@mui/icons-material/SelectAll";
+import Deselect from "@mui/icons-material/Deselect";
+import Block from "@mui/icons-material/Block";
+import CheckCircle from "@mui/icons-material/CheckCircle";
+import Delete from "@mui/icons-material/Delete";
+import { useUIStore, useCompanyStore } from "../../store";
+import { getPageSizeCSS, getCompanyLogoHtml, PRINT_TRIGGER_SCRIPT, COMMON_PRINT_CSS, getGlobalPrintFooterHtml } from "../../utils/printStyles";
+import { formatDate } from "../../utils/format";
 
 export interface ColDef<T = any> {
   field?: string;
@@ -43,6 +50,20 @@ export interface OrbxGridProps<T = any> {
   showSearch?: boolean;
   showExport?: boolean;
   summaryCards?: React.ReactNode;
+  enableSelection?: boolean;
+  selectedRows?: T[];
+  onSelectionChange?: (selectedRows: T[]) => void;
+  rowKey?: (row: T) => string | number;
+  bulkActions?: (selectedRows: T[], clearSelection: () => void) => React.ReactNode;
+  onBulkDelete?: (selectedRows: T[]) => void | Promise<void>;
+  onDeleteRow?: (row: T) => void | Promise<void>;
+  onBulkStatusChange?: (selectedRows: T[], is_active: boolean) => void | Promise<void>;
+  extraFilters?: React.ReactNode;
+  fromDate?: string;
+  toDate?: string;
+  onDateChange?: (fromDate: string, toDate: string) => void;
+  hideDateFields?: boolean;
+  printOverride?: (rows: T[], printWindow: Window) => void;
 }
 
 export default function OrbxGrid<T = any>({
@@ -57,6 +78,20 @@ export default function OrbxGrid<T = any>({
   showSearch = true,
   showExport = true,
   summaryCards,
+  enableSelection = true,
+  selectedRows,
+  onSelectionChange,
+  rowKey,
+  bulkActions,
+  onBulkDelete,
+  onDeleteRow,
+  onBulkStatusChange,
+  extraFilters,
+  fromDate: fromDateProp = "",
+  toDate: toDateProp = "",
+  hideDateFields = false,
+  onDateChange,
+  printOverride,
 }: OrbxGridProps<T>) {
   const [searchText, setSearchText] = useState("");
   const [page, setPage] = useState(0);
@@ -66,12 +101,42 @@ export default function OrbxGrid<T = any>({
     return sortableCol?.field || "";
   });
   const [order, setOrder] = useState<"asc" | "desc">("desc");
-  const [fromDate, setFromDate] = useState("");
-  const [toDate, setToDate] = useState("");
+  const [fromDate, setFromDate] = useState(fromDateProp);
+  const [toDate, setToDate] = useState(toDateProp);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string | number>>(new Set());
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [confirmStatusTarget, setConfirmStatusTarget] = useState<boolean | null>(null);
+  const [bulkProcessing, setBulkProcessing] = useState(false);
 
   const theme = useTheme();
   const isDark = theme.palette.mode === "dark";
   const { headerState } = useUIStore();
+
+  const getRowKey = (row: T): string | number => {
+    if (rowKey) return rowKey(row);
+    if ((row as any)?.id !== undefined && (row as any)?.id !== null) return (row as any).id;
+    if ((row as any)?.code) return (row as any).code;
+    return JSON.stringify(row);
+  };
+
+  useEffect(() => {
+    if (selectedRows) {
+      const set = new Set<string | number>();
+      selectedRows.forEach((r) => set.add(getRowKey(r)));
+      setSelectedKeys(set);
+    }
+  }, [selectedRows]);
+
+  useEffect(() => {
+    setPage(0);
+  }, [rowData]);
+
+  useEffect(() => {
+    setFromDate(fromDateProp);
+  }, [fromDateProp]);
+  useEffect(() => {
+    setToDate(toDateProp);
+  }, [toDateProp]);
 
   const dateFieldKey = useMemo(() => {
     if (rowData.length === 0) return null;
@@ -102,34 +167,59 @@ export default function OrbxGrid<T = any>({
       return col.valueFormatter({ value: rawVal, data: row });
     }
     if (typeof rawVal === "boolean") {
-      return rawVal ? "Yes" : "No";
+      return rawVal ? "Active" : "Inactive";
     }
-    if (rawVal === null || rawVal === undefined) {
+    if (rawVal === null || rawVal === undefined || rawVal === "") {
       return "-";
+    }
+    if (
+      typeof rawVal === "string" &&
+      (col.field?.toLowerCase().includes("date") ||
+        col.headerName?.toLowerCase().includes("date") ||
+        /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2})?/.test(rawVal))
+    ) {
+      return formatDate(rawVal);
     }
     return String(rawVal);
   };
 
   const getColAlignment = (col: ColDef) => {
     if (col.align) return col.align;
+    if (col.type === "numericColumn") return "right";
     
     const fieldName = (col.field || "").toLowerCase();
     const headerName = (col.headerName || "").toLowerCase();
-    
+
+    // Names, descriptions, and party headers should align left even if field contains 'id' (e.g. ledger_id)
+    if (
+      headerName.includes("name") ||
+      headerName.includes("desc") ||
+      headerName.includes("title") ||
+      headerName.includes("party") ||
+      headerName.includes("supplier") ||
+      headerName.includes("customer")
+    ) {
+      return "left";
+    }
+
+    const centerAlignKeys = [
+      "no", "number", "code", "date", "status", "serial", "ref", "year", "active"
+    ];
+    if (
+      fieldName === "id" ||
+      headerName === "id" ||
+      centerAlignKeys.some(k => fieldName.includes(k) || headerName.includes(k))
+    ) {
+      return "center";
+    }
+
     const rightAlignKeys = [
       "qty", "quantity", "rate", "amount", "weight", "price", "val", "value", 
       "balance", "total", "units", "prev", "current", "salary", "hours", 
       "work", "reading", "meter", "consumed", "gst", "cgst", "sgst", "bill", "payment"
     ];
-    if (col.type === "numericColumn" || rightAlignKeys.some(k => fieldName.includes(k) || headerName.includes(k))) {
+    if (rightAlignKeys.some(k => fieldName.includes(k) || headerName.includes(k))) {
       return "right";
-    }
-    
-    const centerAlignKeys = [
-      "no", "number", "code", "date", "status", "id", "serial", "ref", "year", "active"
-    ];
-    if (centerAlignKeys.some(k => fieldName.includes(k) || headerName.includes(k))) {
-      return "center";
     }
     
     return "left";
@@ -192,6 +282,60 @@ export default function OrbxGrid<T = any>({
     return result;
   }, [rowData, searchText, orderBy, order, columnDefs, dateFieldKey, fromDate, toDate]);
 
+  const processedKeys = useMemo(() => processedRows.map(getRowKey), [processedRows]);
+
+  const allSelected = useMemo(() => {
+    if (processedKeys.length === 0) return false;
+    return processedKeys.every((k) => selectedKeys.has(k));
+  }, [processedKeys, selectedKeys]);
+
+  const someSelected = useMemo(() => {
+    if (allSelected) return false;
+    return processedKeys.some((k) => selectedKeys.has(k));
+  }, [processedKeys, selectedKeys, allSelected]);
+
+  const toggleSelectAll = () => {
+    const next = new Set(selectedKeys);
+    if (allSelected) {
+      processedKeys.forEach((k) => next.delete(k));
+    } else {
+      processedKeys.forEach((k) => next.add(k));
+    }
+    setSelectedKeys(next);
+    if (onSelectionChange) {
+      onSelectionChange(rowData.filter((r) => next.has(getRowKey(r))));
+    }
+  };
+
+  const handleSelectRow = (row: T, e?: React.ChangeEvent<HTMLInputElement> | React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    const key = getRowKey(row);
+    const next = new Set(selectedKeys);
+    if (next.has(key)) {
+      next.delete(key);
+    } else {
+      next.add(key);
+    }
+    setSelectedKeys(next);
+    if (onSelectionChange) {
+      onSelectionChange(rowData.filter((r) => next.has(getRowKey(r))));
+    }
+  };
+
+  const clearSelection = () => {
+    const next = new Set<string | number>();
+    setSelectedKeys(next);
+    if (onSelectionChange) onSelectionChange([]);
+  };
+
+  const selectAll = () => {
+    const next = new Set(processedKeys);
+    setSelectedKeys(next);
+    if (onSelectionChange) {
+      onSelectionChange(rowData.filter((r) => next.has(getRowKey(r))));
+    }
+  };
+
   // Paginated Rows
   const paginatedRows = useMemo(() => {
     const start = page * rowsPerPage;
@@ -225,6 +369,10 @@ export default function OrbxGrid<T = any>({
   const handlePrint = (previewOnly: boolean) => {
     const printWindow = window.open("", "_blank");
     if (!printWindow) return;
+    if (printOverride) {
+      printOverride(processedRows, printWindow);
+      return;
+    }
 
     const savedConfig = localStorage.getItem("orbx_print_config");
     let gridPaperSize: "A4" | "A5" = "A4";
@@ -252,32 +400,35 @@ export default function OrbxGrid<T = any>({
     const now = new Date().toLocaleString();
     const title = headerState.title || "Report";
 
+    const comp = useCompanyStore.getState().company;
+    const companyTitle = comp?.name || "OrbX Nexus ERP";
+    const logoHtml = getCompanyLogoHtml(true, comp);
+
     printWindow.document.write(`
       <!DOCTYPE html>
       <html>
         <head>
-          <title>${title} - OrbX Nexus</title>
+          <title>${title} - ${companyTitle}</title>
           <style>
-            @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+            ${COMMON_PRINT_CSS}
             @page { size: ${getPageSizeCSS(gridPaperSize)}; margin: 15mm; }
             body { font-family: 'Inter', sans-serif; color: #1a1a1a; margin: 0; padding: 0; line-height: 1.5; font-size: 11px; }
             .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e0e0e0; padding-bottom: 12px; margin-bottom: 20px; }
             .logo-container { display: flex; align-items: center; gap: 12px; }
-            .logo { height: 57px; }
+            .logo-wrapper img { height: 57px; max-width: 140px; object-fit: contain; }
             .company-title { font-size: 18px; font-weight: 700; color: #104f32; letter-spacing: -0.01em; }
             .report-info { text-align: right; font-size: 10px; color: #718096; line-height: 1.4; }
             .report-title { font-size: 18px; font-weight: 700; color: #1c3f60; margin-bottom: 15px; text-transform: uppercase; letter-spacing: 0.5px; }
             table { width: 100%; border-collapse: collapse; margin-top: 10px; }
             th { border-top: 1px solid #1a1a1a; border-bottom: 1px solid #1a1a1a; color: #1a1a1a; font-weight: 600; text-align: left; padding: 8px 4px; font-size: 10px; text-transform: uppercase; }
             td { padding: 8px 4px; border-bottom: 1px solid #e2e8f0; color: #2d3748; font-size: 10px; }
-            .footer { position: fixed; bottom: 0; width: 100%; display: flex; justify-content: space-between; font-size: 9px; color: #a0aec0; border-top: 1px solid #e0e0e0; padding-top: 8px; }
           </style>
         </head>
         <body>
           <div class="header">
             <div class="logo-container">
-              <img src="/logo-light.svg" class="logo" alt="OrbX Nexus" />
-              <span class="company-title">OrbX Nexus ERP</span>
+              <div class="logo-wrapper">${logoHtml}</div>
+              <span class="company-title">${companyTitle}</span>
             </div>
             <div class="report-info">
               <div>Date/Time: ${now}</div>
@@ -293,22 +444,8 @@ export default function OrbxGrid<T = any>({
               ${rowsHtml}
             </tbody>
           </table>
-          <div class="footer">
-            <span>OrbX Nexus ERP - Professional Enterprise Report</span>
-            <span>Page 1 of 1</span>
-          </div>
-          ${
-            previewOnly
-              ? ""
-              : `
-          <script>
-            window.onload = function() {
-              window.print();
-              window.close();
-            }
-          </script>
-          `
-          }
+          ${getGlobalPrintFooterHtml()}
+          ${previewOnly ? "" : PRINT_TRIGGER_SCRIPT}
         </body>
       </html>
     `);
@@ -371,7 +508,7 @@ export default function OrbxGrid<T = any>({
                 }}
               />
             )}
-            {dateFieldKey && (
+            {!hideDateFields && dateFieldKey && (
               <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, flexShrink: 0 }}>
                 <TextField
                   type="date"
@@ -381,6 +518,7 @@ export default function OrbxGrid<T = any>({
                   onChange={(e) => {
                     setFromDate(e.target.value);
                     setPage(0);
+                    onDateChange?.(e.target.value, toDate);
                   }}
                   slotProps={{ inputLabel: { shrink: true } }}
                   sx={{
@@ -390,6 +528,7 @@ export default function OrbxGrid<T = any>({
                     },
                   }}
                 />
+                {extraFilters}
                 <TextField
                   type="date"
                   label="To"
@@ -398,6 +537,7 @@ export default function OrbxGrid<T = any>({
                   onChange={(e) => {
                     setToDate(e.target.value);
                     setPage(0);
+                    onDateChange?.(fromDate, e.target.value);
                   }}
                   slotProps={{ inputLabel: { shrink: true } }}
                   sx={{
@@ -407,21 +547,11 @@ export default function OrbxGrid<T = any>({
                     },
                   }}
                 />
-                {(fromDate || toDate) && (
-                  <Button
-                    size="small"
-                    variant="text"
-                    color="error"
-                    onClick={() => {
-                      setFromDate("");
-                      setToDate("");
-                      setPage(0);
-                    }}
-                    sx={{ textTransform: "none", fontWeight: 600 }}
-                  >
-                    Clear Dates
-                  </Button>
-                )}
+              </Box>
+            )}
+            {hideDateFields && extraFilters && (
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, flexShrink: 0 }}>
+                {extraFilters}
               </Box>
             )}
           </Box>
@@ -572,6 +702,29 @@ export default function OrbxGrid<T = any>({
                   },
                 }}
               >
+                {enableSelection && (
+                  <TableCell
+                    padding="checkbox"
+                    sx={{
+                      backgroundColor: isDark ? "#123524 !important" : "#E6EBE8 !important",
+                      borderColor: "divider",
+                      width: 48,
+                      textAlign: "center",
+                    }}
+                  >
+                    <Checkbox
+                      size="small"
+                      indeterminate={someSelected}
+                      checked={allSelected}
+                      onChange={toggleSelectAll}
+                      sx={{
+                        p: 0.5,
+                        color: isDark ? "rgba(255,255,255,0.7)" : "rgba(0,0,0,0.6)",
+                        "&.Mui-checked, &.MuiCheckbox-indeterminate": { color: "#16C47F" },
+                      }}
+                    />
+                  </TableCell>
+                )}
                 {columnDefs.map((col, idx) => {
                   const isSortable = col.sortable !== false && col.field;
                   const align = getColAlignment(col);
@@ -610,43 +763,70 @@ export default function OrbxGrid<T = any>({
             </TableHead>
             <TableBody>
               {paginatedRows.length > 0 ? (
-                paginatedRows.map((row, rIdx) => (
-                  <TableRow
-                    key={rIdx}
-                    hover
-                    onClick={() => onRowClicked?.(row)}
-                    sx={{
-                      cursor: onRowClicked ? "pointer" : "default",
-                      backgroundColor: rIdx % 2 === 0 ? "background.paper" : isDark ? "#112119" : "#F4F6F5",
-                      "&:hover": {
-                        backgroundColor: isDark ? "rgba(22, 196, 127, 0.08) !important" : "rgba(22, 196, 127, 0.04) !important",
-                      },
-                      "& td": {
-                        borderColor: "divider",
-                        py: 0.8,
-                        fontSize: "0.825rem",
-                        whiteSpace: "nowrap",
-                      },
-                    }}
-                  >
-                    {columnDefs.map((col, cIdx) => (
-                      <TableCell
-                        key={cIdx}
-                        align={getColAlignment(col)}
-                        style={{
-                           width: col.width,
-                           minWidth: col.minWidth || col.width || 80,
-                           maxWidth: col.maxWidth,
-                        }}
-                      >
-                        {renderCellContent(row, col)}
-                      </TableCell>
-                    ))}
-                  </TableRow>
-                ))
+                paginatedRows.map((row, rIdx) => {
+                  const key = getRowKey(row);
+                  const isSelected = selectedKeys.has(key);
+                  return (
+                    <TableRow
+                      key={rIdx}
+                      hover
+                      selected={isSelected}
+                      onClick={() => onRowClicked?.(row)}
+                      sx={{
+                        cursor: onRowClicked ? "pointer" : "default",
+                        backgroundColor: isSelected
+                          ? (isDark ? "rgba(22, 196, 127, 0.15) !important" : "rgba(22, 196, 127, 0.08) !important")
+                          : (rIdx % 2 === 0 ? "background.paper" : isDark ? "#112119" : "#F4F6F5"),
+                        "&:hover": {
+                          backgroundColor: isDark ? "rgba(22, 196, 127, 0.2) !important" : "rgba(22, 196, 127, 0.12) !important",
+                        },
+                        "& td": {
+                          borderColor: "divider",
+                          py: 0.8,
+                          fontSize: "0.825rem",
+                          whiteSpace: "nowrap",
+                        },
+                      }}
+                    >
+                      {enableSelection && (
+                        <TableCell
+                          padding="checkbox"
+                          onClick={(e) => e.stopPropagation()}
+                          sx={{ width: 48, textAlign: "center" }}
+                        >
+                          <Checkbox
+                            size="small"
+                            checked={isSelected}
+                            onChange={(e) => handleSelectRow(row, e)}
+                            sx={{
+                              p: 0.5,
+                              color: isDark ? "rgba(255,255,255,0.4)" : "rgba(0,0,0,0.3)",
+                              "&.Mui-checked": { color: "#16C47F" },
+                            }}
+                          />
+                        </TableCell>
+                      )}
+                      {columnDefs.map((col, cIdx) => (
+                        <TableCell
+                          key={cIdx}
+                          align={getColAlignment(col)}
+                          style={{
+                            width: col.width,
+                            minWidth: col.minWidth || col.width || 80,
+                            maxWidth: col.maxWidth,
+                            overflow: col.maxWidth ? "hidden" : undefined,
+                            textOverflow: col.maxWidth ? "ellipsis" : undefined,
+                          }}
+                        >
+                          {renderCellContent(row, col)}
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  );
+                })
               ) : (
                 <TableRow>
-                  <TableCell colSpan={columnDefs.length || 1} align="center" sx={{ py: 6 }}>
+                  <TableCell colSpan={(columnDefs.length || 1) + (enableSelection ? 1 : 0)} align="center" sx={{ py: 6 }}>
                     <Typography variant="body2" color="text.secondary" sx={{ fontStyle: "italic" }}>
                       {loading ? "Loading data..." : "No Rows To Show"}
                     </Typography>
@@ -676,6 +856,16 @@ export default function OrbxGrid<T = any>({
                     },
                   }}
                 >
+                  {enableSelection && (
+                    <TableCell
+                      padding="checkbox"
+                      sx={{
+                        backgroundColor: isDark ? "#0f2b1d" : "#e1ebe6",
+                        borderColor: "divider",
+                        width: 48,
+                      }}
+                    />
+                  )}
                   {columnDefs.map((col, cIdx) => {
                     const isFirst = cIdx === 0;
                     const align = getColAlignment(col);
@@ -743,6 +933,89 @@ export default function OrbxGrid<T = any>({
           }}
         />
       </Card>
+
+      {/* Bulk Delete Dialog */}
+      <Dialog open={confirmDeleteOpen} onClose={() => setConfirmDeleteOpen(false)} maxWidth="xs" fullWidth>
+        <DialogTitle sx={{ fontWeight: 700 }}>Delete Selected Records?</DialogTitle>
+        <DialogContent>
+          <Alert severity="error" sx={{ mb: 1 }}>
+            Are you sure you want to delete <strong>{selectedKeys.size}</strong> selected record(s)?
+            <br />
+            This action cannot be undone.
+          </Alert>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2, gap: 1 }}>
+          <Button onClick={() => setConfirmDeleteOpen(false)} variant="outlined" disabled={bulkProcessing}>
+            Cancel
+          </Button>
+          <Button
+            color="error"
+            variant="contained"
+            disabled={bulkProcessing}
+            onClick={async () => {
+              if (!onBulkDelete && !onDeleteRow) return;
+              setBulkProcessing(true);
+              try {
+                const rows = rowData.filter((r) => selectedKeys.has(getRowKey(r)));
+                if (onBulkDelete) {
+                  await onBulkDelete(rows);
+                } else if (onDeleteRow) {
+                  for (const row of rows) {
+                    await onDeleteRow(row);
+                  }
+                }
+                clearSelection();
+              } catch (e: any) {
+                alert(e?.message || "Failed to delete selected records");
+              } finally {
+                setBulkProcessing(false);
+                setConfirmDeleteOpen(false);
+              }
+            }}
+          >
+            {bulkProcessing ? "Deleting..." : `Delete ${selectedKeys.size} Records`}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Bulk Status Change Dialog */}
+      <Dialog open={confirmStatusTarget !== null} onClose={() => setConfirmStatusTarget(null)} maxWidth="xs" fullWidth>
+        <DialogTitle sx={{ fontWeight: 700 }}>
+          {confirmStatusTarget === false ? "Mark Selected as Inactive?" : "Mark Selected as Active?"}
+        </DialogTitle>
+        <DialogContent>
+          <Alert severity={confirmStatusTarget === false ? "warning" : "info"} sx={{ mb: 1 }}>
+            Are you sure you want to set <strong>{selectedKeys.size}</strong> selected record(s) to{" "}
+            <strong>{confirmStatusTarget === false ? "Inactive" : "Active"}</strong>?
+          </Alert>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2, gap: 1 }}>
+          <Button onClick={() => setConfirmStatusTarget(null)} variant="outlined" disabled={bulkProcessing}>
+            Cancel
+          </Button>
+          <Button
+            color={confirmStatusTarget === false ? "warning" : "success"}
+            variant="contained"
+            disabled={bulkProcessing}
+            onClick={async () => {
+              if (onBulkStatusChange === undefined || confirmStatusTarget === null) return;
+              setBulkProcessing(true);
+              try {
+                const rows = rowData.filter((r) => selectedKeys.has(getRowKey(r)));
+                await onBulkStatusChange(rows, confirmStatusTarget);
+                clearSelection();
+              } catch (e: any) {
+                alert(e?.message || "Failed to update status of selected records");
+              } finally {
+                setBulkProcessing(false);
+                setConfirmStatusTarget(null);
+              }
+            }}
+          >
+            {bulkProcessing ? "Updating..." : confirmStatusTarget === false ? "Set Inactive" : "Set Active"}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }

@@ -25,6 +25,7 @@ from app.api import (
     stock, labour_bill, salary, contractor,
     reports, biometrics, backups,
     audit, financial_years, sequences,
+    payroll_config, job_work_bill,
 )
 
 DEFAULT_YEARS = [
@@ -48,10 +49,26 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         # Migrate ledger table if needed
-        for col in ("city VARCHAR(100)", "pincode VARCHAR(10)", "state VARCHAR(100)", "photo TEXT", "process_id INTEGER", "process_ids VARCHAR(500)"):
+        for col in (
+            "city VARCHAR(100)",
+            "pincode VARCHAR(10)",
+            "state VARCHAR(100)",
+            "photo TEXT",
+            "process_id INTEGER",
+            "process_ids VARCHAR(500)",
+            "staff_category VARCHAR(20) DEFAULT 'Staff'",
+            "basic_salary NUMERIC(15, 2)",
+            "per_day_salary NUMERIC(15, 2) DEFAULT 0",
+            "hourly_rate NUMERIC(15, 2) DEFAULT 0",
+        ):
             await conn.execute(text(f"ALTER TABLE master.ledgers ADD COLUMN IF NOT EXISTS {col}"))
         # Migrate processes table if needed
-        for col in ("company_rate NUMERIC(15, 4) DEFAULT 0", "contractor_rate NUMERIC(15, 4) DEFAULT 0"):
+        for col in (
+            "company_rate NUMERIC(15, 4) DEFAULT 0",
+            "contractor_rate NUMERIC(15, 4) DEFAULT 0",
+            "gst_percent NUMERIC(5, 2) DEFAULT 0.0",
+            "process_ids VARCHAR(200)",
+        ):
             await conn.execute(text(f"ALTER TABLE master.processes ADD COLUMN IF NOT EXISTS {col}"))
         # Migrate products table if needed
         await conn.execute(text("ALTER TABLE master.products ADD COLUMN IF NOT EXISTS weight NUMERIC(15, 3) DEFAULT 0"))
@@ -88,6 +105,89 @@ async def lifespan(app: FastAPI):
             "p2_to VARCHAR(10)"
         ):
             await conn.execute(text(f"ALTER TABLE master.locations ADD COLUMN IF NOT EXISTS {col}"))
+
+        # Add biometric_id column to master.ledgers
+        try:
+            await conn.execute(text("ALTER TABLE master.ledgers ADD COLUMN IF NOT EXISTS biometric_id VARCHAR(50)"))
+        except Exception:
+            pass
+
+        # Ensure all staff ledgers are active and typed as Staff
+        try:
+            await conn.execute(text("""
+                UPDATE master.ledgers l
+                SET is_active = TRUE
+                WHERE (
+                    l.ledger_type = 'Staff'
+                    OR l.name ILIKE '%(Staff%'
+                    OR EXISTS (
+                        SELECT 1 FROM master.ledger_groups lg
+                        WHERE lg.id = l.group_id
+                          AND (lg.name ILIKE '%Staff%' OR lg.name ILIKE '%Salary%')
+                    )
+                )
+                AND (l.is_active IS FALSE OR l.is_active IS NULL);
+            """))
+            await conn.execute(text("""
+                UPDATE master.ledgers l
+                SET ledger_type = 'Staff'
+                WHERE (
+                    l.name ILIKE '%(Staff%'
+                    OR EXISTS (
+                        SELECT 1 FROM master.ledger_groups lg
+                        WHERE lg.id = l.group_id
+                          AND (lg.name ILIKE '%Staff%' OR lg.name ILIKE '%Salary%')
+                    )
+                )
+                AND (l.ledger_type IS NULL OR l.ledger_type = 'Account');
+            """))
+        except Exception as e:
+            print(f"Staff ledger migration notice: {e}")
+
+        # Create payroll config and holidays tables
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS master.payroll_config (
+                    id SERIAL PRIMARY KEY,
+                    device_name VARCHAR(200),
+                    device_ip VARCHAR(100),
+                    device_port INTEGER DEFAULT 4370,
+                    device_protocol VARCHAR(50) DEFAULT 'ZKTeco',
+                    auto_sync BOOLEAN DEFAULT FALSE,
+                    shift_name VARCHAR(100) DEFAULT 'General Shift',
+                    shift_start VARCHAR(10) DEFAULT '09:00',
+                    shift_end VARCHAR(10) DEFAULT '18:00',
+                    ot_after_hours NUMERIC(5,2) DEFAULT 8.0,
+                    grace_minutes INTEGER DEFAULT 15,
+                    week_off_days VARCHAR(50) DEFAULT '0',
+                    working_days_per_month INTEGER DEFAULT 26,
+                    payout_day VARCHAR(20) DEFAULT 'Saturday',
+                    created_at TIMESTAMP DEFAULT NOW(),
+                    updated_at TIMESTAMP DEFAULT NOW()
+                );
+            """))
+            try:
+                await conn.execute(text("ALTER TABLE master.payroll_config ADD COLUMN IF NOT EXISTS payout_day VARCHAR(20) DEFAULT 'Saturday'"))
+            except Exception:
+                pass
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS master.payroll_holidays (
+                    id SERIAL PRIMARY KEY,
+                    holiday_date DATE NOT NULL,
+                    holiday_name VARCHAR(200) NOT NULL,
+                    description TEXT,
+                    created_at TIMESTAMP DEFAULT NOW()
+                );
+            """))
+        except Exception as e:
+            print(f"Payroll config table creation notice: {e}")
+
+        # Ensure stock_items columns
+        try:
+            await conn.execute(text("ALTER TABLE master.stock_items ADD COLUMN IF NOT EXISTS rate NUMERIC(15, 2) DEFAULT 0"))
+            await conn.execute(text("ALTER TABLE master.stock_items ADD COLUMN IF NOT EXISTS gst_percent NUMERIC(5, 2) DEFAULT 0"))
+        except Exception as e:
+            print(f"Stock items rate/gst migration notice: {e}")
     print("[OK] Master tables created")
 
     # 3. Ensure financial year schemas exist and run migrations on year tables
@@ -98,6 +198,35 @@ async def lifespan(app: FastAPI):
             async with engine.begin() as conn:
                 for col in ("items JSONB DEFAULT '[]'::jsonb", "outward_ids JSONB DEFAULT '[]'::jsonb", "dispatch_through VARCHAR(255)", "freight_items JSONB DEFAULT '[]'::jsonb"):
                     await conn.execute(text(f"ALTER TABLE fy_{fy['year_str']}.labour_bills ADD COLUMN IF NOT EXISTS {col}"))
+                for col in ("items JSONB DEFAULT '[]'::jsonb", "inward_ids JSONB DEFAULT '[]'::jsonb", "outward_ids JSONB DEFAULT '[]'::jsonb", "dispatch_through VARCHAR(255)", "freight_items JSONB DEFAULT '[]'::jsonb", "quantity NUMERIC(15,3) DEFAULT 0", "rate NUMERIC(15,2) DEFAULT 0", "amount NUMERIC(15,2) DEFAULT 0", "is_paid BOOLEAN DEFAULT FALSE", "payment_status VARCHAR(20) DEFAULT 'UNPAID'", "paid_amount NUMERIC(15,2) DEFAULT 0", "pending_amount NUMERIC(15,2) DEFAULT 0"):
+                    try:
+                        await conn.execute(text(f"ALTER TABLE fy_{fy['year_str']}.job_work_bills ADD COLUMN IF NOT EXISTS {col}"))
+                    except Exception:
+                        pass
+                # Recalculate quantity for existing labour bills to shotblasting weight if items present
+                try:
+                    await conn.execute(text(f"""
+                        UPDATE fy_{fy['year_str']}.labour_bills lb
+                        SET quantity = COALESCE(
+                            NULLIF((
+                                SELECT SUM(COALESCE(NULLIF(elem->>'quantity', ''), '0')::numeric)
+                                FROM jsonb_array_elements(lb.items) AS elem
+                                JOIN master.processes p ON p.id = NULLIF(elem->>'process_id', '')::int
+                                WHERE p.name ILIKE '%shot%' OR p.process_code ILIKE '%shot%'
+                            ), 0),
+                            (
+                                SELECT COALESCE(NULLIF(elem->>'quantity', ''), '0')::numeric
+                                FROM jsonb_array_elements(lb.items) AS elem
+                                LIMIT 1
+                            ),
+                            lb.quantity
+                        )
+                        WHERE lb.items IS NOT NULL 
+                          AND jsonb_typeof(lb.items) = 'array' 
+                          AND jsonb_array_length(lb.items) > 0;
+                    """))
+                except Exception as e:
+                    print(f"Labour bill weight migration notice for fy_{fy['year_str']}: {e}")
                 await conn.execute(
                     text(
                         f"ALTER TABLE fy_{fy['year_str']}.stock_item_movements "
@@ -134,6 +263,18 @@ async def lifespan(app: FastAPI):
                         f"ADD COLUMN IF NOT EXISTS register_ids JSONB DEFAULT '[]'::jsonb"
                     )
                 )
+                for col in (
+                    "pay_type VARCHAR(20) DEFAULT 'Daily'",
+                    "total_hours NUMERIC(15,2) DEFAULT 0",
+                    "hourly_rate NUMERIC(15,2) DEFAULT 0",
+                    "pay_period_type VARCHAR(20) DEFAULT 'Monthly'",
+                    "from_date DATE",
+                    "to_date DATE"
+                ):
+                    try:
+                        await conn.execute(text(f"ALTER TABLE fy_{fy['year_str']}.salary_vouchers ADD COLUMN IF NOT EXISTS {col}"))
+                    except Exception:
+                        pass
             print(f"[OK] Schema fy_{fy['year_str']} tables migrated")
         except Exception as e:
             print(f"[WARNING] Could not create/migrate schema for {fy['year_str']}: {e}")
@@ -173,6 +314,7 @@ async def lifespan(app: FastAPI):
             {"document_type": "voucher_purchase", "prefix": "PUR-", "suffix": "/26-27", "current_number": 0, "padding_width": 3},
             {"document_type": "voucher_misc_expenses", "prefix": "EXP-", "suffix": "/26-27", "current_number": 0, "padding_width": 3},
             {"document_type": "labour_bill", "prefix": "LBB-", "suffix": "/26-27", "current_number": 0, "padding_width": 3},
+            {"document_type": "job_work_bill", "prefix": "JWB-", "suffix": "/26-27", "current_number": 0, "padding_width": 3},
             {"document_type": "staff_advance_payment", "prefix": "SAP-", "suffix": "/26-27", "current_number": 0, "padding_width": 3},
             {"document_type": "staff_advance_receipt", "prefix": "SAR-", "suffix": "/26-27", "current_number": 0, "padding_width": 3},
             {"document_type": "salary_voucher", "prefix": "SAL-", "suffix": "/26-27", "current_number": 0, "padding_width": 3},
@@ -309,6 +451,7 @@ app.include_router(products.router, prefix=f"{settings.API_V1_STR}/products", ta
 app.include_router(vouchers.router, prefix=f"{settings.API_V1_STR}/vouchers", tags=["Vouchers"])
 app.include_router(stock.router, prefix=f"{settings.API_V1_STR}/stock", tags=["Stock"])
 app.include_router(labour_bill.router, prefix=f"{settings.API_V1_STR}/labour-bills", tags=["Labour Bills"])
+app.include_router(job_work_bill.router, prefix=f"{settings.API_V1_STR}/job-work-bills", tags=["Job Work Bills"])
 app.include_router(salary.router, prefix=f"{settings.API_V1_STR}/payroll", tags=["Payroll"])
 app.include_router(contractor.router, prefix=f"{settings.API_V1_STR}/contractor", tags=["Contractor"])
 app.include_router(reports.router, prefix=f"{settings.API_V1_STR}/reports", tags=["Reports"])
@@ -317,6 +460,7 @@ app.include_router(backups.router, prefix=f"{settings.API_V1_STR}/backups", tags
 app.include_router(audit.router, prefix=f"{settings.API_V1_STR}/audit", tags=["Audit"])
 app.include_router(financial_years.router, prefix=f"{settings.API_V1_STR}/financial-years", tags=["Financial Years"])
 app.include_router(sequences.router, prefix=f"{settings.API_V1_STR}/sequences", tags=["Sequences"])
+app.include_router(payroll_config.router, prefix=f"{settings.API_V1_STR}/payroll/config-settings", tags=["Payroll Config"])
 
 
 @app.get("/")

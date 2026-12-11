@@ -18,9 +18,9 @@ import PageHeader from "../../components/PageHeader";
 
 const AutocompleteAny = Autocomplete as any;
 import OrbxGrid from "../../components/tables/OrbxGrid";
-import { useAuthStore } from "../../store";
+import { useAuthStore, useCompanyStore } from "../../store";
 import { LazyAutocomplete } from "../../components/LazyAutocomplete";
-import { COMMON_PRINT_CSS, getPageSizeCSS } from "../../utils/printStyles";
+import { COMMON_PRINT_CSS, getPageSizeCSS, getCompanyLogoHtml, PRINT_TRIGGER_SCRIPT, getGlobalPrintFooterHtml } from "../../utils/printStyles";
 import { formatQty, formatWeight, formatAmount } from "../../utils/format";
 
 export const resolveProcessName = (procId: any, processesList: any[]): string => {
@@ -49,6 +49,7 @@ export function InwardVoucherPage() {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<any>(null);
+  const [selectedSupplierId, setSelectedSupplierId] = useState<number | string>("");
 
   const { data: items = [], isLoading, refetch } = useQuery({
     queryKey: ["stock-inward", activeFY],
@@ -57,13 +58,30 @@ export function InwardVoucherPage() {
   const { data: products = [] } = useQuery({ queryKey: ["products"], queryFn: async () => (await api.get("/products/")).data });
   const { data: processes = [] } = useQuery({ queryKey: ["processes"], queryFn: async () => (await api.get("/products/processes/all")).data });
   const { data: ledgers = [] } = useQuery({ queryKey: ["ledgers-all"], queryFn: async () => (await api.get("/ledgers/")).data });
+  const { data: masterSuppliers = [] } = useQuery({
+    queryKey: ["ledgers", "Account"],
+    queryFn: async () => (await api.get("/ledgers/?ledger_type=Account")).data,
+  });
   const { data: companyData } = useQuery({ queryKey: ["company"], queryFn: async () => (await api.get("/company/")).data });
 
   const ledgerMap = useMemo(() => {
     const map: Record<number, string> = {};
     ledgers.forEach((l: any) => map[l.id] = l.name);
+    masterSuppliers.forEach((l: any) => map[l.id] = l.name);
     return map;
-  }, [ledgers]);
+  }, [ledgers, masterSuppliers]);
+
+  // Linked directly from Master - Supplier
+  const supplierOptions = useMemo(() => {
+    return (masterSuppliers || [])
+      .map((s: any) => ({ id: s.id, name: s.name }))
+      .sort((a: any, b: any) => (a.name || "").localeCompare(b.name || ""));
+  }, [masterSuppliers]);
+
+  const filteredItems = useMemo(() => {
+    if (!selectedSupplierId) return items;
+    return items.filter((row: any) => Number(row.ledger_id) === Number(selectedSupplierId));
+  }, [items, selectedSupplierId]);
 
   const deleteMutation = useMutation({
     mutationFn: (id: number) => api.delete(`/stock/inward/${id}?fy=${activeFY}`),
@@ -79,11 +97,12 @@ export function InwardVoucherPage() {
     if (!printWindow) return;
 
     const savedConfig = localStorage.getItem("orbx_print_config");
+    const compData = (Array.isArray(companyData) ? companyData[0] : companyData) || useCompanyStore.getState().company;
     let printConfig = {
-      showLogo: true,
-      inwardPaperSize: "A4",
-      inwardTitle: "Inward Challan",
-      inwardTerms: "1. Received goods are subject to count & quality checks.\n2. Report discrepancies within 24 hours.",
+      showLogo: compData?.show_logo ?? true,
+      inwardPaperSize: compData?.inward_paper_size || "A4",
+      inwardTitle: compData?.inward_title || "Inward Challan",
+      inwardTerms: compData?.inward_terms || "1. Received goods are subject to count & quality checks.\n2. Report discrepancies within 24 hours.",
     };
     if (savedConfig) {
       try {
@@ -91,10 +110,7 @@ export function InwardVoucherPage() {
       } catch (e) {}
     }
 
-    const logoBase64 = localStorage.getItem("company_logo");
-    const logoHtml = (printConfig.showLogo && logoBase64)
-      ? `<img src="${logoBase64}" />` : "";
-    const compData = Array.isArray(companyData) ? companyData[0] : companyData;
+    const logoHtml = getCompanyLogoHtml(printConfig.showLogo, compData);
     const cName = compData?.name || compData?.company_name || "SRI METAL";
     const cAddress = compData?.address || [compData?.address_line1, compData?.address_line2].filter(Boolean).join(", ") || "";
     const cCityStatePin = [compData?.city, compData?.state, compData?.pincode].filter(Boolean).join(" - ");
@@ -161,7 +177,7 @@ export function InwardVoucherPage() {
         <head>
           <title>Print Inward - ${row.inward_no}</title>
           <style>
-            @page { size: ${getPageSizeCSS(printConfig.inwardPaperSize as any)}; margin: 15mm; }
+            @page { size: ${getPageSizeCSS(printConfig.inwardPaperSize as any)}; margin: 10mm 12mm; }
             ${COMMON_PRINT_CSS}
           </style>
         </head>
@@ -242,12 +258,8 @@ export function InwardVoucherPage() {
             </div>
             <div class="thank-you-note">Thank you for your business!</div>
           </div>
-          <script>
-            window.onload = function() {
-              window.print();
-              setTimeout(function() { window.close(); }, 500);
-            };
-          </script>
+          ${getGlobalPrintFooterHtml()}
+          ${PRINT_TRIGGER_SCRIPT}
         </body>
       </html>
     `);
@@ -256,13 +268,12 @@ export function InwardVoucherPage() {
 
   const colDefs: ColDef[] = [
     { field: "inward_no", headerName: "Voucher No.", width: 140 },
-    { field: "inward_date", headerName: "Date", width: 100, maxWidth: 100 },
-    { field: "ledger_id", headerName: "Supplier Name", width: 180, valueGetter: (p) => ledgerMap[p.data?.ledger_id] || p.data?.ledger_id || "" },
-    { field: "serial_no", headerName: "Serial No", width: 95, maxWidth: 95 },
-    { field: "ref_date", headerName: "Ref Date", width: 90, maxWidth: 90 },
+    { field: "inward_date", headerName: "Date", width: 120, minWidth: 110 },
+    { field: "ledger_id", headerName: "Supplier Name", width: 220, minWidth: 180, align: "left", valueGetter: (p) => ledgerMap[p.data?.ledger_id] || p.data?.ledger_id || "" },
+    { field: "serial_no", headerName: "Serial No", width: 120, minWidth: 100, align: "left" },
+    { field: "ref_date", headerName: "Ref Date", width: 120, minWidth: 110 },
     { field: "quantity", headerName: "Total Qty", width: 95, maxWidth: 95, type: "numericColumn" },
     { field: "total_weight", headerName: "Net Weight (kg)", width: 140, type: "numericColumn", valueFormatter: (p) => `${formatWeight(p.value)} kg` },
-    { field: "is_completed", headerName: "Status", width: 80, maxWidth: 80, cellRenderer: (p: any) => <Chip size="small" label={p.value ? "Completed" : "Pending"} color={p.value ? "success" : "warning"} /> },
     { headerName: "Actions", width: 130, sortable: false, filter: false, cellRenderer: (p: any) => (
       <Box sx={{ display: "flex", gap: 0.5, alignItems: "center", height: "100%" }}>
         <Tooltip title="Print Slip"><IconButton size="small" onClick={() => handlePrintInward(p.data)}><Print fontSize="small" /></IconButton></Tooltip>
@@ -281,15 +292,66 @@ export function InwardVoucherPage() {
     <Box>
       <PageHeader
         title="Inward Voucher"
-        breadcrumbs={[{ label: "Process Voucher" }, { label: "Inward Voucher" }]}
+        breadcrumbs={[{ label: "Customer Material" }]}
       />
       <OrbxGrid
-        rowData={items}
+        rowData={filteredItems}
         columnDefs={colDefs}
         loading={isLoading}
         onRefresh={() => refetch()}
+        onBulkDelete={async (rows) => {
+          await Promise.all(rows.map((r) => deleteMutation.mutateAsync(r.id)));
+        }}
         onAdd={() => handleOpen()}
         addLabel="New Inward"
+        extraFilters={
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+            <TextField
+              select
+              size="small"
+              label="Supplier"
+              value={selectedSupplierId}
+              onChange={(e) => setSelectedSupplierId(e.target.value)}
+              slotProps={{
+                inputLabel: { shrink: true },
+                select: {
+                  MenuProps: {
+                    slotProps: {
+                      paper: {
+                        sx: { maxHeight: 320, borderRadius: "8px" },
+                      },
+                    },
+                  },
+                },
+              }}
+              sx={{
+                minWidth: 180,
+                maxWidth: 260,
+                "& .MuiOutlinedInput-root": {
+                  borderRadius: "8px",
+                },
+              }}
+            >
+              <MenuItem value="">All Suppliers</MenuItem>
+              {supplierOptions.map((s) => (
+                <MenuItem key={s.id} value={s.id}>
+                  {s.name}
+                </MenuItem>
+              ))}
+            </TextField>
+            {selectedSupplierId && (
+              <Button
+                size="small"
+                variant="text"
+                color="error"
+                onClick={() => setSelectedSupplierId("")}
+                sx={{ textTransform: "none", fontWeight: 600, whiteSpace: "nowrap" }}
+              >
+                Clear Supplier
+              </Button>
+            )}
+          </Box>
+        }
       />
       <InwardVoucherDialog
         open={open}
@@ -315,7 +377,14 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
 
   const { data: products = [] } = useQuery({ queryKey: ["products"], queryFn: async () => (await api.get("/products/")).data });
   const { data: processes = [] } = useQuery({ queryKey: ["processes"], queryFn: async () => (await api.get("/products/processes/all")).data });
-  const { data: ledgers = [] } = useQuery({ queryKey: ["ledgers-all"], queryFn: async () => (await api.get("/ledgers/")).data });
+  const { data: ledgers = [] } = useQuery({
+    queryKey: ["ledgers", "Account"],
+    queryFn: async () => (await api.get("/ledgers/?ledger_type=Account")).data,
+  });
+  const { data: allLedgers = [] } = useQuery({
+    queryKey: ["ledgers-all"],
+    queryFn: async () => (await api.get("/ledgers/")).data,
+  });
 
   const { data: suggestedProcesses = [] } = useQuery({
     queryKey: ["suggested-processes", activeFY],
@@ -330,8 +399,15 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
 
   const ledgerMapObj = useMemo(() => {
     const map: Record<number | string, any> = {};
+    allLedgers.forEach((l: any) => { map[l.id] = l; });
     ledgers.forEach((l: any) => { map[l.id] = l; });
     return map;
+  }, [ledgers, allLedgers]);
+
+  const supplierOptions = useMemo(() => {
+    return (ledgers || [])
+      .map((s: any) => ({ id: s.id, name: s.name }))
+      .sort((a: any, b: any) => (a.name || "").localeCompare(b.name || ""));
   }, [ledgers]);
 
 
@@ -490,7 +566,6 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
   };
 
   const handleRemoveLineItem = (index: number) => {
-    if (lineItems.length === 1) return;
     setLineItems((prev) => prev.filter((_, i) => i !== index));
   };
 
@@ -516,7 +591,7 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
   return (
     <Dialog open={open} onClose={onClose} maxWidth="lg" fullWidth>
       <form onSubmit={handleSubmit((d) => saveMutation.mutate(d))} onKeyDown={handleKeyDown}>
-        <DialogTitle sx={{ fontWeight: 700, color: "#023020" }}>
+        <DialogTitle sx={{ fontWeight: 700, color: "text.primary" }}>
           {editing ? "Edit Inward Voucher" : "New Inward Voucher"}
         </DialogTitle>
         <DialogContent dividers>
@@ -533,8 +608,9 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
                 size="small"
                 value={ledgerMapObj[watch("ledger_id")] || null}
                 onChange={(_, val) => setValue("ledger_id", val ? val.id : "")}
-                options={ledgers}
+                options={supplierOptions}
                 getOptionLabel={(option: any) => option.name || ""}
+                isOptionEqualToValue={(option: any, val: any) => option?.id === val?.id || String(option?.id) === String(val?.id)}
                 noOptionsText="No matching suppliers"
                 renderInput={(params) => <TextField {...params} label="Supplier Name *" required={!watch("ledger_id")} />}
               />
@@ -561,12 +637,12 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
  
             {/* Line Items Table */}
             <Grid size={{ xs: 12 }}>
-              <Typography sx={{ fontWeight: 600, color: "#023020", mb: 1 }} variant="subtitle2">
+              <Typography sx={{ fontWeight: 600, color: "text.primary", mb: 1 }} variant="subtitle2">
                 Product Line Items
               </Typography>
               <Paper variant="outlined" sx={{ borderRadius: "8px", overflow: "hidden" }}>
                 <Table size="small">
-                  <TableHead sx={{ bgcolor: "#f4f9f6" }}>
+                  <TableHead>
                     <TableRow>
                       <TableCell sx={{ width: 50, fontWeight: 700 }} align="center">S. No</TableCell>
                       <TableCell sx={{ fontWeight: 700 }}>Product Name *</TableCell>
@@ -577,7 +653,15 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
                     </TableRow>
                   </TableHead>
                   <TableBody>
-                    {lineItems.map((item, idx) => (
+                    {lineItems.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={6} align="center" sx={{ py: 3 }}>
+                          <Typography variant="body2" color="text.secondary">
+                            No Items / NIL Items
+                          </Typography>
+                        </TableCell>
+                      </TableRow>
+                    ) : lineItems.map((item, idx) => (
                        <TableRow key={idx}>
                          <TableCell align="center">{idx + 1}</TableCell>
                         <TableCell>
@@ -624,12 +708,7 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
                             onChange={(e) => handleLineItemChange(idx, "weight", e.target.value)}
                             fullWidth
                             slotProps={{
-                              input: { readOnly: true },
-                              htmlInput: { "data-field": "weight", "data-row-index": idx }
-                            }}
-                            sx={{
-                              bgcolor: "action.hover",
-                              "& .MuiInputBase-input": { cursor: "not-allowed", fontWeight: 600 }
+                              htmlInput: { "data-field": "weight", "data-row-index": idx, step: "any" }
                             }}
                           />
                         </TableCell>
@@ -639,7 +718,7 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
                           </Typography>
                         </TableCell>
                         <TableCell align="center">
-                          <IconButton size="small" color="error" onClick={() => handleRemoveLineItem(idx)} disabled={lineItems.length === 1} tabIndex={-1}>
+                          <IconButton size="small" color="error" onClick={() => handleRemoveLineItem(idx)} tabIndex={-1}>
                             <RemoveCircle fontSize="small" />
                           </IconButton>
                         </TableCell>
@@ -655,15 +734,23 @@ function InwardVoucherDialog({ open, onClose, editing }: InwardVoucherDialogProp
 
             {/* Totals Summary Footer */}
             <Grid size={{ xs: 12 }}>
-              <Paper variant="outlined" sx={{ p: 2, bgcolor: "#f4f9f6", borderColor: "#023020", borderRadius: "8px", display: "flex", justifyContent: "space-around", alignItems: "center" }}>
+              <Paper variant="outlined" sx={{
+                p: 2,
+                bgcolor: (theme) => theme.palette.mode === "dark" ? "rgba(22, 196, 127, 0.08)" : "#f4f9f6",
+                borderColor: (theme) => theme.palette.mode === "dark" ? "rgba(22, 196, 127, 0.3)" : "divider",
+                borderRadius: "8px",
+                display: "flex",
+                justifyContent: "space-around",
+                alignItems: "center"
+              }}>
                 <Box sx={{ textAlign: "center" }}>
                   <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>TOTAL QUANTITY</Typography>
-                  <Typography variant="h6" sx={{ fontWeight: 800, color: "#023020" }}>{totalQty}</Typography>
+                  <Typography variant="h6" sx={{ fontWeight: 800, color: (theme) => theme.palette.mode === "dark" ? "primary.main" : "#023020" }}>{totalQty}</Typography>
                 </Box>
                 <Divider orientation="vertical" flexItem />
                 <Box sx={{ textAlign: "center" }}>
                   <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>NET WEIGHT (KG)</Typography>
-                  <Typography variant="h6" sx={{ fontWeight: 800, color: "#023020" }}>{formatWeight(netWeight)} kg</Typography>
+                  <Typography variant="h6" sx={{ fontWeight: 800, color: (theme) => theme.palette.mode === "dark" ? "primary.main" : "#023020" }}>{formatWeight(netWeight)} kg</Typography>
                 </Box>
               </Paper>
             </Grid>
@@ -688,15 +775,15 @@ export function OutwardVoucherPage() {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<any>(null);
-
-
+  const [selectedSupplierId, setSelectedSupplierId] = useState<number | string>("");
 
   const { data: items = [], isLoading, refetch } = useQuery({
     queryKey: ["stock-outward", activeFY],
     queryFn: async () => (await api.get(`/stock/outward?fy=${activeFY}`)).data,
   });
   const { data: products = [] } = useQuery({ queryKey: ["products"], queryFn: async () => (await api.get("/products/")).data });
-  const { data: ledgers = [] } = useQuery({ queryKey: ["ledgers", "Supplier"], queryFn: async () => (await api.get("/ledgers/?ledger_type=Account")).data });
+  const { data: ledgers = [] } = useQuery({ queryKey: ["ledgers", "Account"], queryFn: async () => (await api.get("/ledgers/?ledger_type=Account")).data });
+  const { data: allLedgers = [] } = useQuery({ queryKey: ["ledgers-all"], queryFn: async () => (await api.get("/ledgers/")).data });
   const { data: companyData } = useQuery({ queryKey: ["company"], queryFn: async () => (await api.get("/company/")).data });
   const { data: processes = [] } = useQuery({ queryKey: ["processes"], queryFn: async () => (await api.get("/products/processes/all")).data });
   const { data: inwardVouchers = [] } = useQuery({
@@ -712,9 +799,22 @@ export function OutwardVoucherPage() {
 
   const ledgerMap = useMemo(() => {
     const map: Record<number, string> = {};
+    allLedgers.forEach((l: any) => map[l.id] = l.name);
     ledgers.forEach((l: any) => map[l.id] = l.name);
     return map;
+  }, [allLedgers, ledgers]);
+
+  // Linked directly from Master - Supplier
+  const supplierOptions = useMemo(() => {
+    return (ledgers || [])
+      .map((s: any) => ({ id: s.id, name: s.name }))
+      .sort((a: any, b: any) => (a.name || "").localeCompare(b.name || ""));
   }, [ledgers]);
+
+  const filteredItems = useMemo(() => {
+    if (!selectedSupplierId) return items;
+    return items.filter((row: any) => Number(row.ledger_id) === Number(selectedSupplierId));
+  }, [items, selectedSupplierId]);
 
   const productMapObj = useMemo(() => {
     const map: Record<number | string, any> = {};
@@ -796,11 +896,12 @@ export function OutwardVoucherPage() {
     if (!printWindow) return;
 
     const savedConfig = localStorage.getItem("orbx_print_config");
+    const compData = (Array.isArray(companyData) ? companyData[0] : companyData) || useCompanyStore.getState().company;
     let printConfig = {
-      showLogo: true,
-      outwardPaperSize: "A5",
-      outwardTitle: "Delivery Note",
-      outwardTerms: "1. Goods once sold/delivered cannot be taken back.\n2. Subject to company terms of carriage.",
+      showLogo: compData?.show_logo ?? true,
+      outwardPaperSize: compData?.outward_paper_size || "A4",
+      outwardTitle: compData?.outward_title || "Delivery Note",
+      outwardTerms: compData?.outward_terms || "1. Goods once sold/delivered cannot be taken back.\n2. Subject to company terms of carriage.",
     };
     if (savedConfig) {
       try {
@@ -813,12 +914,7 @@ export function OutwardVoucherPage() {
       } catch (e) {}
     }
 
-    const logoBase64 = localStorage.getItem("company_logo");
-    const logoHtml = (printConfig.showLogo && logoBase64)
-      ? `<img src="${logoBase64}" />`
-      : "";
-
-    const compData = Array.isArray(companyData) ? companyData[0] : companyData;
+    const logoHtml = getCompanyLogoHtml(printConfig.showLogo, compData);
     const cName = compData?.name || compData?.company_name || "SRI METAL";
     const cAddress = compData?.address || [compData?.address_line1, compData?.address_line2].filter(Boolean).join(", ") || "";
     const cCityStatePin = [compData?.city, compData?.state, compData?.pincode].filter(Boolean).join(" - ");
@@ -979,17 +1075,17 @@ export function OutwardVoucherPage() {
         
         rowsHtml += `<tr>
           <td style="text-align: center; white-space: nowrap;">${idx + 1}</td>
-          <td rowspan="${rowspanCount}" style="vertical-align: top; font-weight: 700; padding-top: 8px; white-space: nowrap;">${r.jobNo}</td>
-          <td style="font-weight: 600; white-space: nowrap;">${r.itemName}</td>
-          <td style="white-space: nowrap;">${r.processName}</td>
+          <td rowspan="${rowspanCount}" style="vertical-align: top; font-weight: 700; padding-top: 4px; white-space: nowrap;">${r.jobNo}</td>
+          <td style="font-weight: 600;">${r.itemName}</td>
+          <td>${r.processName}</td>
           <td style="text-align: right; white-space: nowrap;">${formatQty(r.quantity)}</td>
           <td style="text-align: right; font-weight: 600; white-space: nowrap;">${formatWeight(r.total_weight)} kg</td>
         </tr>`;
       } else {
         rowsHtml += `<tr>
           <td style="text-align: center; white-space: nowrap;">${idx + 1}</td>
-          <td style="font-weight: 600; white-space: nowrap;">${r.itemName}</td>
-          <td style="white-space: nowrap;">${r.processName}</td>
+          <td style="font-weight: 600;">${r.itemName}</td>
+          <td>${r.processName}</td>
           <td style="text-align: right; white-space: nowrap;">${formatQty(r.quantity)}</td>
           <td style="text-align: right; font-weight: 600; white-space: nowrap;">${formatWeight(r.total_weight)} kg</td>
         </tr>`;
@@ -1002,7 +1098,7 @@ export function OutwardVoucherPage() {
         <head>
           <title>Print Outward - ${row.outward_no}</title>
           <style>
-            @page { size: ${getPageSizeCSS(printConfig.outwardPaperSize as any)}; margin: 15mm; }
+            @page { size: ${getPageSizeCSS(printConfig.outwardPaperSize as any)}; margin: 10mm 12mm; }
             ${COMMON_PRINT_CSS}
           </style>
         </head>
@@ -1039,25 +1135,24 @@ export function OutwardVoucherPage() {
             </div>
           </div>
           <table class="items-table">
-            <thead style="background-color: #0f5132 !important; color: #ffffff !important; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important;">
-              <tr style="background-color: #0f5132 !important; color: #ffffff !important; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important;">
-                <th style="width: 50px; text-align: center; white-space: nowrap; background-color: #0f5132 !important; color: #ffffff !important;">S.No</th>
-                <th style="width: 120px; white-space: nowrap; background-color: #0f5132 !important; color: #ffffff !important;">Job Order No</th>
-                <th style="white-space: nowrap; background-color: #0f5132 !important; color: #ffffff !important;">Product Description</th>
-                <th style="white-space: nowrap; background-color: #0f5132 !important; color: #ffffff !important;">NATURE OF PROCESS</th>
-                <th style="text-align: right; width: 70px; white-space: nowrap; background-color: #0f5132 !important; color: #ffffff !important;">Quantity</th>
-                <th style="text-align: right; width: 120px; white-space: nowrap; background-color: #0f5132 !important; color: #ffffff !important;">Total Wt (kg)</th>
+            <thead>
+              <tr>
+                <th style="width: 45px; text-align: center; white-space: nowrap;">S.No</th>
+                <th style="width: 120px; white-space: nowrap;">Job Order No</th>
+                <th>Product Description</th>
+                <th>NATURE OF PROCESS</th>
+                <th style="text-align: right; width: 75px; white-space: nowrap;">Quantity</th>
+                <th style="text-align: right; width: 110px; white-space: nowrap;">Total Wt (kg)</th>
               </tr>
             </thead>
             <tbody>
               ${rowsHtml}
             </tbody>
             <tfoot>
-              <tr><td colspan="6" style="height: 100px; border: none; background: transparent;"></td></tr>
               <tr style="border-top: 2px solid #0f5132;">
-                <td colspan="4" style="text-align: right; font-weight: 700; padding: 6px 8px; white-space: nowrap;">Total:</td>
-                <td style="text-align: right; font-weight: 700; padding: 6px 8px; white-space: nowrap;">${formatQty(totalOutwardQty)}</td>
-                <td style="text-align: right; font-weight: 700; padding: 6px 8px; white-space: nowrap;">${formatWeight(totalOutwardWeight)} kg</td>
+                <td colspan="4" style="text-align: right; font-weight: 700; padding: 5px 6px; white-space: nowrap;">Total:</td>
+                <td style="text-align: right; font-weight: 700; padding: 5px 6px; white-space: nowrap;">${formatQty(totalOutwardQty)}</td>
+                <td style="text-align: right; font-weight: 700; padding: 5px 6px; white-space: nowrap;">${formatWeight(totalOutwardWeight)} kg</td>
               </tr>
             </tfoot>
           </table>
@@ -1087,12 +1182,8 @@ export function OutwardVoucherPage() {
             </div>
             <div class="thank-you-note">Thank you for your business!</div>
           </div>
-          <script>
-            window.onload = function() {
-              window.print();
-              setTimeout(function() { window.close(); }, 500);
-            };
-          </script>
+          ${getGlobalPrintFooterHtml()}
+          ${PRINT_TRIGGER_SCRIPT}
         </body>
       </html>
     `);
@@ -1101,13 +1192,29 @@ export function OutwardVoucherPage() {
 
   const colDefs: ColDef[] = [
     { field: "outward_no", headerName: "Voucher No.", width: 140 },
-    { field: "outward_date", headerName: "Date", width: 100, maxWidth: 100 },
-    { field: "ledger_id", headerName: "Customer Name", width: 180, valueGetter: (p) => ledgerMap[p.data?.ledger_id] || p.data?.ledger_id || "" },
-    { field: "serial_no", headerName: "Serial No", width: 95, maxWidth: 95 },
-    { field: "inward_id", headerName: "Inward Ref.", width: 160, cellRenderer: (p: any) => {
+    { field: "outward_date", headerName: "Date", width: 120, minWidth: 110 },
+    { field: "ledger_id", headerName: "Customer Name", width: 220, minWidth: 180, align: "left", valueGetter: (p) => ledgerMap[p.data?.ledger_id] || p.data?.ledger_id || "" },
+    { field: "serial_no", headerName: "Serial No", width: 120, minWidth: 100, align: "left" },
+    { field: "inward_id", headerName: "Inward Ref.", width: 160, maxWidth: 200, cellRenderer: (p: any) => {
       const ids = p.data?.inward_ids || (p.data?.inward_id ? [p.data.inward_id] : []);
       const names = ids.map((id: number) => inwardMap[id]).filter(Boolean);
-      return names.length > 0 ? names.join(", ") : "-";
+      const text = names.length > 0 ? names.join(", ") : "-";
+      return (
+        <Tooltip title={text} arrow placement="top">
+          <span
+            style={{
+              display: "inline-block",
+              maxWidth: "200px",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              verticalAlign: "middle",
+            }}
+          >
+            {text}
+          </span>
+        </Tooltip>
+      );
     } },
     { field: "quantity", headerName: "Total Qty", width: 95, maxWidth: 95, type: "numericColumn" },
     { field: "total_weight", headerName: "Net Weight (kg)", width: 140, type: "numericColumn", valueFormatter: (p) => `${formatWeight(p.value)} kg` },
@@ -1122,14 +1229,65 @@ export function OutwardVoucherPage() {
 
   return (
     <Box>
-      <PageHeader title="Outward Voucher" subtitle="Record outgoing process work" breadcrumbs={[{ label: "Customer Material" }, { label: "Outward Voucher" }]} />
+      <PageHeader title="Outward Voucher" subtitle="Record outgoing process work" breadcrumbs={[{ label: "Customer Material" }]} />
       <OrbxGrid
-        rowData={items}
+        rowData={filteredItems}
         columnDefs={colDefs}
         loading={isLoading}
         onRefresh={() => refetch()}
+        onBulkDelete={async (rows) => {
+          await Promise.all(rows.map((r) => deleteMutation.mutateAsync(r.id)));
+        }}
         onAdd={() => handleOpen()}
         addLabel="New Outward"
+        extraFilters={
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+            <TextField
+              select
+              size="small"
+              label="Supplier"
+              value={selectedSupplierId}
+              onChange={(e) => setSelectedSupplierId(e.target.value)}
+              slotProps={{
+                inputLabel: { shrink: true },
+                select: {
+                  MenuProps: {
+                    slotProps: {
+                      paper: {
+                        sx: { maxHeight: 320, borderRadius: "8px" },
+                      },
+                    },
+                  },
+                },
+              }}
+              sx={{
+                minWidth: 180,
+                maxWidth: 260,
+                "& .MuiOutlinedInput-root": {
+                  borderRadius: "8px",
+                },
+              }}
+            >
+              <MenuItem value="">All Suppliers</MenuItem>
+              {supplierOptions.map((s) => (
+                <MenuItem key={s.id} value={s.id}>
+                  {s.name}
+                </MenuItem>
+              ))}
+            </TextField>
+            {selectedSupplierId && (
+              <Button
+                size="small"
+                variant="text"
+                color="error"
+                onClick={() => setSelectedSupplierId("")}
+                sx={{ textTransform: "none", fontWeight: 600, whiteSpace: "nowrap" }}
+              >
+                Clear Supplier
+              </Button>
+            )}
+          </Box>
+        }
       />
       <OutwardVoucherDialog
         open={open}
@@ -1170,7 +1328,7 @@ const InwardPickerDialog = memo(function InwardPickerDialog({
 }) {
   return (
     <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
-      <DialogTitle sx={{ fontWeight: 700, color: "#023020", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+      <DialogTitle sx={{ fontWeight: 700, color: "text.primary", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <Box>
           Select Pending Inward Voucher
           <Typography variant="body2" color="text.secondary" sx={{ fontWeight: 400, mt: 0.25 }}>
@@ -1178,7 +1336,7 @@ const InwardPickerDialog = memo(function InwardPickerDialog({
           </Typography>
         </Box>
         <Button size="small" variant="contained"
-          sx={{ bgcolor: "#023020", "&:hover": { bgcolor: "#034d30" }, textTransform: "none" }}
+          sx={{ textTransform: "none" }}
           onClick={onClose}>Done</Button>
       </DialogTitle>
       <DialogContent dividers sx={{ p: 0 }}>
@@ -1189,7 +1347,7 @@ const InwardPickerDialog = memo(function InwardPickerDialog({
           </Box>
         ) : (
           <Table size="small">
-            <TableHead sx={{ bgcolor: "#f4f9f6" }}>
+            <TableHead>
               <TableRow>
                 <TableCell sx={{ fontWeight: 700 }}>Inward No</TableCell>
                 <TableCell sx={{ fontWeight: 700 }}>Date</TableCell>
@@ -1217,10 +1375,13 @@ const InwardPickerDialog = memo(function InwardPickerDialog({
                 const alreadySelected = selectedInwards.some((s) => s.id === inv.id);
                 return (
                   <TableRow key={inv.id} hover
-                    sx={{ cursor: alreadySelected ? "default" : "pointer", bgcolor: alreadySelected ? "#e8f5e9" : "inherit" }}
+                    sx={{
+                      cursor: alreadySelected ? "default" : "pointer",
+                      bgcolor: alreadySelected ? (theme) => theme.palette.mode === "dark" ? "rgba(22, 196, 127, 0.15)" : "#e8f5e9" : "inherit"
+                    }}
                     onClick={() => !alreadySelected && onSelect(inv)}>
                     <TableCell>
-                      <Typography variant="body2" sx={{ fontWeight: 700, color: "#023020" }}>{inv.inward_no}</Typography>
+                      <Typography variant="body2" sx={{ fontWeight: 700, color: "text.primary" }}>{inv.inward_no}</Typography>
                     </TableCell>
                     <TableCell>
                       <Typography variant="body2">
@@ -1236,7 +1397,7 @@ const InwardPickerDialog = memo(function InwardPickerDialog({
                       <Typography variant="body2" color="text.secondary">{resolveProcessName(inv.process_id, processes) || "-"}</Typography>
                     </TableCell>
                     <TableCell align="right">
-                      <Typography variant="body2" sx={{ fontWeight: 700, color: balanceQty > 0 ? "#023020" : "text.secondary" }}>
+                      <Typography variant="body2" sx={{ fontWeight: 700, color: balanceQty > 0 ? (theme) => theme.palette.mode === "dark" ? "primary.main" : "#023020" : "text.secondary" }}>
                         {balanceQty > 0 ? balanceQty.toLocaleString() : "-"}
                       </Typography>
                     </TableCell>
@@ -1248,10 +1409,10 @@ const InwardPickerDialog = memo(function InwardPickerDialog({
                     </TableCell>
                     <TableCell align="center">
                       {alreadySelected ? (
-                        <Typography variant="caption" sx={{ color: "#023020", fontWeight: 700 }}>✓ Added</Typography>
+                        <Typography variant="caption" sx={{ color: (theme) => theme.palette.mode === "dark" ? "primary.main" : "#023020", fontWeight: 700 }}>✓ Added</Typography>
                       ) : (
                         <Button size="small" variant="contained"
-                          sx={{ textTransform: "none", fontWeight: 600, bgcolor: "#023020", "&:hover": { bgcolor: "#034d30" } }}
+                          sx={{ textTransform: "none", fontWeight: 600 }}
                           onClick={(e) => { e.stopPropagation(); onSelect(inv); }}>
                           Add
                         </Button>
@@ -1298,13 +1459,17 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
   const { data: ledgers = [] } = useQuery({ queryKey: ["ledgers", "Supplier"], queryFn: async () => (await api.get("/ledgers/?ledger_type=Account")).data });
   const { data: allLedgers = [] } = useQuery({ queryKey: ["ledgers-all"], queryFn: async () => (await api.get("/ledgers/")).data });
 
-  // Pending inward vouchers — pre-fetched as soon as a supplier is chosen,
-  // so the picker opens instantly (no loading delay after click)
+  // Pending inward vouchers — pre-fetched as soon as a supplier is chosen or when modal opens
   const { data: pendingInwards = [] } = useQuery({
-    queryKey: ["pending-inward", activeFY, pickerLedgerId],
-    queryFn: async () => (await api.get(`/stock/inward/pending-outward?fy=${activeFY}${pickerLedgerId ? `&ledger_id=${pickerLedgerId}` : ""}`)).data,
-    enabled: !!pickerLedgerId,   // pre-fetch the moment supplier is picked
-    staleTime: 30_000,           // cache 30s so re-opening is instant
+    queryKey: ["pending-inward", activeFY, pickerLedgerId, editing?.id],
+    queryFn: async () => {
+      let url = `/stock/inward/pending-outward?fy=${activeFY}`;
+      if (pickerLedgerId) url += `&ledger_id=${pickerLedgerId}`;
+      if (editing?.id) url += `&exclude_outward_id=${editing.id}`;
+      return (await api.get(url)).data;
+    },
+    enabled: open && (!!pickerLedgerId || !!editing?.id || selectedInwards.length > 0),
+    staleTime: 0,
   });
 
   const sortedPendingInwards = useMemo(() => {
@@ -1358,7 +1523,7 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
     });
   }, [selectedInwards, pendingInwards]);
 
-  // Map of product quantities in the voucher currently being edited (to add back to stock balance to prevent double-deduction)
+  // Map of product quantities in the voucher currently being edited
   const editingProductQtyMap = useMemo(() => {
     if (!editing) return {};
     const map: Record<number, number> = {};
@@ -1401,13 +1566,13 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
               product_id: Number(it.product_id),
               process_id: it.process_id ? Number(it.process_id) : null,
               quantity: Number(it.quantity) || 0,
-              balance_qty: Number(it.quantity) || 0,
+              balance_qty: Number(inv.balance_qty ?? 0),
             }));
           } else if (inv.product_id) {
             lineItems = [{
               product_id: Number(inv.product_id), process_id: null,
               quantity: Number(inv.quantity || 0),
-              balance_qty: Number(inv.balance_qty || inv.quantity || 0)
+              balance_qty: Number(inv.balance_qty || 0)
             }];
           }
         } catch {}
@@ -1435,73 +1600,8 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
       });
     });
 
-    // Add back quantities of the voucher currently being edited, so we display the correct pre-outward balance
-    if (editing) {
-      let editingItems: any[] = [];
-      if (typeof editing.items === "string") {
-        try { editingItems = JSON.parse(editing.items); } catch {}
-      } else if (Array.isArray(editing.items)) {
-        editingItems = editing.items;
-      }
-      if (editingItems.length > 0) {
-        editingItems.forEach((it: any) => {
-          const pid = Number(it.product_id);
-          if (pid) {
-            const targetInwardId = it.inward_id || editing.inward_id || "";
-            if (targetInwardId) {
-              const exactKey = `${targetInwardId}_${pid}_${it.process_id ?? ""}`;
-              const fallbackKey = `${targetInwardId}_${pid}_`;
-              const key = map[exactKey] ? exactKey : fallbackKey;
-              
-              if (!map[key]) {
-                const prod = productMapObj[pid];
-                const inv = enrichedSelectedInwards.find((s) => s.id === Number(targetInwardId));
-                map[key] = {
-                  key,
-                  inwardId: Number(targetInwardId),
-                  inwardNo: inv?.inward_no || `#${targetInwardId}`,
-                  productId: pid,
-                  processId: key === exactKey ? (it.process_id ?? null) : null,
-                  quantity: Number(it.quantity) || 0,
-                  balance: Number(it.quantity) || 0,
-                  productName: prod?.name || `Product #${pid}`,
-                };
-              } else {
-                map[key].balance += Number(it.quantity) || 0;
-              }
-            }
-          }
-        });
-      } else if (editing.product_id) {
-        const pid = Number(editing.product_id);
-        const targetInwardId = editing.inward_id || "";
-        if (targetInwardId) {
-          const exactKey = `${targetInwardId}_${pid}_${editing.process_id ?? ""}`;
-          const fallbackKey = `${targetInwardId}_${pid}_`;
-          const key = map[exactKey] ? exactKey : fallbackKey;
-          
-          if (!map[key]) {
-            const prod = productMapObj[pid];
-            const inv = enrichedSelectedInwards.find((s) => s.id === Number(targetInwardId));
-            map[key] = {
-              key,
-              inwardId: Number(targetInwardId),
-              inwardNo: inv?.inward_no || `#${targetInwardId}`,
-              productId: pid,
-              processId: key === exactKey ? (editing.process_id ?? null) : null,
-              quantity: Number(editing.quantity) || 0,
-              balance: Number(editing.quantity) || 0,
-              productName: prod?.name || `Product #${pid}`,
-            };
-          } else {
-            map[key].balance += Number(editing.quantity) || 0;
-          }
-        }
-      }
-    }
-
     return map;
-  }, [enrichedSelectedInwards, productMapObj, editing]);
+  }, [enrichedSelectedInwards, productMapObj]);
 
   // Line items available for outward = from the selected inward(s)
   const availableLineItems = useMemo(() => {
@@ -1564,29 +1664,24 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
     return dbBal + editingQty;
   }, [enrichedSelectedInwards, lineItemBalanceMap, productBalanceMap, editingProductQtyMap]);
 
-  const getLiveStockForProductProcessInward = useCallback((productId: number, processId: number | null, inwardId: number | null) => {
-    if (!inwardId) return 0;
-    const initialBal = getProductBalance(productId, processId, inwardId);
-    
-    // Check if the inward has a process-specific stock for this product
-    const exactKey = `${inwardId}_${productId}_${processId ?? ""}`;
-    const hasExactInwardStock = !!lineItemBalanceMap[exactKey];
+  const getLiveStockForProductProcessInward = useCallback((productId: number, processId: number | null | string, inwardId: number | null) => {
+    if (!inwardId && enrichedSelectedInwards.length > 0) return 0;
+    const initialBal = getProductBalance(productId, typeof processId === "number" ? processId : null, inwardId);
     
     const usedQty = lineItems
-      .filter((it) => {
-        const matchesProductAndInward = Number(it.product_id) === productId && Number(it.inward_id) === inwardId;
-        if (!matchesProductAndInward) return false;
-        
-        if (hasExactInwardStock) {
-          return Number(it.process_id) === processId;
-        } else {
-          return true; // consumes from the process-less pool
-        }
-      })
+      .filter((it) => Number(it.product_id) === productId && (inwardId ? Number(it.inward_id) === inwardId : true))
       .reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
       
     return Math.max(0, initialBal - usedQty);
-  }, [lineItemBalanceMap, getProductBalance, lineItems]);
+  }, [getProductBalance, lineItems, enrichedSelectedInwards]);
+
+  const entryLiveStockBal = useMemo(() => {
+    if (!activeInward || !entryProduct) return 0;
+    const inwardId = activeInward.id;
+    const productId = entryProduct.id;
+    const processId = entryProcess ? entryProcess.id : null;
+    return getLiveStockForProductProcessInward(productId, processId, inwardId);
+  }, [activeInward, entryProduct, entryProcess, getLiveStockForProductProcessInward]);
 
   const { register, handleSubmit, reset, watch, setValue } = useForm({
     defaultValues: {
@@ -1713,32 +1808,20 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
     const procIds = new Set<number | string | null>();
     Object.values(lineItemBalanceMap).forEach((li) => {
       if (li.inwardId === activeInward.id && li.productId === entryProduct.id) {
-        procIds.add(li.processId);
+        if (li.processId !== null && li.processId !== undefined) {
+          procIds.add(li.processId);
+        }
       }
     });
-    return processes.filter((p: any) => procIds.has(p.id));
-  }, [activeInward, entryProduct, lineItemBalanceMap, processes]);
-
-  const entryLiveStockBal = useMemo(() => {
-    if (!activeInward || !entryProduct) return 0;
-    const inwardId = activeInward.id;
-    const productId = entryProduct.id;
-    const processId = entryProcess ? entryProcess.id : null;
-    if (entryProcess) {
-      // Process selected: live balance for this specific process
-      return getLiveStockForProductProcessInward(productId, processId, inwardId);
-    }
-    // No process selected yet: sum live balances across ALL processes for this product+inward
-    const matchingKeys = Object.values(lineItemBalanceMap).filter(
-      (li) => li.inwardId === inwardId && li.productId === productId
+    return processes.filter((p: any) => 
+      Array.from(procIds).some((pid) => 
+        p.id === Number(pid) || 
+        String(p.id) === String(pid) || 
+        p.name === pid || 
+        p.process_code === pid
+      )
     );
-    if (matchingKeys.length === 0) {
-      return getLiveStockForProductProcessInward(productId, null, inwardId);
-    }
-    return matchingKeys.reduce((sum, li) => {
-      return sum + getLiveStockForProductProcessInward(productId, li.processId as number | null, inwardId);
-    }, 0);
-  }, [activeInward, entryProduct, entryProcess, getLiveStockForProductProcessInward, lineItemBalanceMap]);
+  }, [activeInward, entryProduct, lineItemBalanceMap, processes]);
 
   const entryTotalWeight = useMemo(() => {
     const qty = Number(entryQty) || 0;
@@ -1759,13 +1842,19 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
   useEffect(() => {
     if (entryProduct && activeInward) {
       setEntryWeight(entryProduct.weight ? String(entryProduct.weight) : "0");
-      // Only auto-set process if the user hasn't already selected one
-      if (!entryProcess) {
-        const match = Object.values(lineItemBalanceMap).find(
-          (li) => li.inwardId === activeInward.id && li.productId === entryProduct.id
-        );
-        if (match && match.processId) {
-          const procObj = processes.find((p: any) => p.id === match.processId);
+      // Find matching process item in lineItemBalanceMap for this activeInward and entryProduct
+      const matches = Object.values(lineItemBalanceMap).filter(
+        (li) => li.inwardId === activeInward.id && li.productId === entryProduct.id
+      );
+      if (matches.length > 0) {
+        const firstMatch = matches[0];
+        if (firstMatch.processId) {
+          const procObj = processes.find((p: any) => 
+            p.id === Number(firstMatch.processId) || 
+            String(p.id) === String(firstMatch.processId) || 
+            p.name === firstMatch.processId || 
+            p.process_code === firstMatch.processId
+          );
           if (procObj) setEntryProcess(procObj);
         }
       }
@@ -1860,7 +1949,6 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
   }, []);
 
   const handleRemoveLineItem = useCallback((index: number) => {
-    if (lineItems.length === 1) return;
     setLineItems((prev) => prev.filter((_, i) => i !== index));
   }, [lineItems.length]);
 
@@ -1913,7 +2001,7 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
   return (
     <Dialog open={open} onClose={onClose} maxWidth="lg" fullWidth>
       <form onSubmit={handleSubmit((d) => saveMutation.mutate(d))} onKeyDown={handleKeyDown}>
-        <DialogTitle sx={{ fontWeight: 700, color: "#023020" }}>
+        <DialogTitle sx={{ fontWeight: 700, color: "text.primary" }}>
           {editing ? "Edit Outward Voucher" : "New Outward Voucher"}
         </DialogTitle>
         <DialogContent dividers>
@@ -1974,7 +2062,7 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
                           <li key={key} {...otherProps}>
                             <Box sx={{ display: "flex", justifyContent: "space-between", width: "100%", py: 0.25 }}>
                               <Box>
-                                <Typography variant="body2" sx={{ fontWeight: 700, color: "#023020" }}>
+                                <Typography variant="body2" sx={{ fontWeight: 700, color: "text.primary" }}>
                                   {option.inward_no} {dateStr && `(${dateStr})`}
                                 </Typography>
                                 {refStr && (
@@ -2001,11 +2089,12 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
                     return (
                       <Box key={inv.id} sx={{
                         display: "inline-flex", alignItems: "center", gap: 0.5,
-                        bgcolor: "#e8f5e9", border: "1.5px solid #023020",
+                        bgcolor: (theme) => theme.palette.mode === "dark" ? "rgba(22, 196, 127, 0.15)" : "#e8f5e9",
+                        border: (theme) => `1.5px solid ${theme.palette.mode === "dark" ? theme.palette.primary.main : "#023020"}`,
                         borderRadius: "999px", px: 1.5, py: 0.4,
-                        boxShadow: "0 1px 3px rgba(2,48,32,0.10)",
+                        boxShadow: (theme) => theme.palette.mode === "dark" ? "none" : "0 1px 3px rgba(2,48,32,0.10)",
                       }}>
-                        <Typography variant="caption" sx={{ fontWeight: 700, color: "#023020", lineHeight: 1.4 }}>
+                        <Typography variant="caption" sx={{ fontWeight: 700, color: (theme) => theme.palette.mode === "dark" ? theme.palette.primary.light : "#023020", lineHeight: 1.4 }}>
                           {inv.inward_no || `#${inv.id}`}
                         </Typography>
                         {(inv.serial_no || inv.ref_no) && (
@@ -2013,7 +2102,7 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
                             · {[inv.serial_no && `S: ${inv.serial_no}`, inv.ref_no && `Ref: ${inv.ref_no}`].filter(Boolean).join(" · ")}
                           </Typography>
                         )}
-                        <IconButton size="small" sx={{ p: 0, ml: 0.25, color: "#023020" }} onClick={() => handleRemoveSelectedInward(inv.id)}>
+                        <IconButton size="small" sx={{ p: 0, ml: 0.25, color: (theme) => theme.palette.mode === "dark" ? theme.palette.primary.light : "#023020" }} onClick={() => handleRemoveSelectedInward(inv.id)}>
                           <Typography sx={{ fontSize: 11, lineHeight: 1 }}>✕</Typography>
                         </IconButton>
                       </Box>
@@ -2026,8 +2115,8 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
             {/* Product Entry Section */}
             {watch("ledger_id") && activeInward && (
               <Grid size={{ xs: 12 }}>
-                <Paper variant="outlined" sx={{ p: 2, bgcolor: "#f9fcfb", borderColor: "#023020", borderRadius: "8px" }}>
-                  <Typography variant="subtitle2" sx={{ fontWeight: 700, color: "#023020", mb: 1.5 }}>
+                <Paper variant="outlined" sx={{ p: 2, bgcolor: (theme) => theme.palette.mode === "dark" ? "rgba(255, 255, 255, 0.02)" : "#f9fcfb", borderColor: "divider", borderRadius: "8px" }}>
+                  <Typography variant="subtitle2" sx={{ fontWeight: 700, color: "text.primary", mb: 1.5 }}>
                     Quick Product Entry
                   </Typography>
                   <Grid container spacing={2} sx={{ alignItems: "flex-start" }}>
@@ -2067,7 +2156,7 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
                         label="Stock Bal"
                         value={entryProduct ? formatWeight(entryLiveStockBal) : "—"}
                         disabled
-                        slotProps={{ htmlInput: { style: { textAlign: "right", fontWeight: 700, color: entryLiveStockBal > 0 ? "#0f5132" : "#dc3545" } } }}
+                        slotProps={{ htmlInput: { style: { textAlign: "right", fontWeight: 700, color: entryLiveStockBal > 0 ? "#16a34a" : "#dc3545" } } }}
                         fullWidth
                       />
                     </Grid>
@@ -2112,7 +2201,7 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
                         variant="contained"
                         onClick={handleAddProductEntry}
                         disabled={!activeInward || !entryProduct || !entryProcess || !entryQty || !!entryQtyError}
-                        sx={{ bgcolor: "#023020", "&:hover": { bgcolor: "#034d30" }, textTransform: "none", fontWeight: 700, height: 38, px: 4 }}
+                        sx={{ textTransform: "none", fontWeight: 700, height: 38, px: 4 }}
                       >
                         Add Product
                       </Button>
@@ -2124,12 +2213,12 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
 
             {/* Line Items Table */}
             <Grid size={{ xs: 12 }}>
-              <Typography sx={{ fontWeight: 600, color: "#023020", mb: 1 }} variant="subtitle2">
+              <Typography sx={{ fontWeight: 600, color: "text.primary", mb: 1 }} variant="subtitle2">
                 Product Line Items
               </Typography>
               <Paper variant="outlined" sx={{ borderRadius: "8px", overflow: "hidden" }}>
                 <Table size="small">
-                  <TableHead sx={{ bgcolor: "#f4f9f6" }}>
+                  <TableHead>
                     <TableRow>
                       <TableCell sx={{ width: 100, fontWeight: 700 }} align="center">Inward No</TableCell>
                       <TableCell sx={{ width: "30%", fontWeight: 700 }}>Product Name *</TableCell>
@@ -2142,7 +2231,15 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
                     </TableRow>
                   </TableHead>
                   <TableBody>
-                    {lineItems.map((item, idx) => {
+                    {lineItems.length === 0 ? (
+                      <TableRow>
+                        <TableCell colSpan={7} align="center" sx={{ py: 3 }}>
+                          <Typography variant="body2" color="text.secondary">
+                            No Items / NIL Items
+                          </Typography>
+                        </TableCell>
+                      </TableRow>
+                    ) : lineItems.map((item, idx) => {
                       const lineInwardNo = (() => {
                         if (item.inward_id) {
                           return inwardMap[item.inward_id] ||
@@ -2158,10 +2255,11 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
                          <TableCell align="center">
                            <Box sx={{
                              display: "inline-flex", alignItems: "center",
-                             bgcolor: "#e8f5e9", border: "1.5px solid #023020",
+                             bgcolor: (theme) => theme.palette.mode === "dark" ? "rgba(22, 196, 127, 0.15)" : "#e8f5e9",
+                             border: (theme) => `1.5px solid ${theme.palette.mode === "dark" ? theme.palette.primary.main : "#023020"}`,
                              borderRadius: "999px", px: 1, py: 0.2,
                            }}>
-                             <Typography variant="caption" sx={{ fontWeight: 700, color: "#023020", whiteSpace: "nowrap", lineHeight: 1.4 }}>
+                             <Typography variant="caption" sx={{ fontWeight: 700, color: (theme) => theme.palette.mode === "dark" ? theme.palette.primary.light : "#023020", whiteSpace: "nowrap", lineHeight: 1.4 }}>
                                {lineInwardNo}
                              </Typography>
                            </Box>
@@ -2344,7 +2442,7 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
                           </Typography>
                         </TableCell>
                         <TableCell align="center">
-                          <IconButton size="small" color="error" onClick={() => handleRemoveLineItem(idx)} disabled={lineItems.length === 1} tabIndex={-1}>
+                          <IconButton size="small" color="error" onClick={() => handleRemoveLineItem(idx)} tabIndex={-1}>
                             <RemoveCircle fontSize="small" />
                           </IconButton>
                         </TableCell>
@@ -2361,15 +2459,23 @@ export function OutwardVoucherDialog({ open, onClose, editing, inwardMap, inward
 
             {/* Totals Summary Footer */}
             <Grid size={{ xs: 12 }}>
-              <Paper variant="outlined" sx={{ p: 2, bgcolor: "#f4f9f6", borderColor: "#023020", borderRadius: "8px", display: "flex", justifyContent: "space-around", alignItems: "center" }}>
+              <Paper variant="outlined" sx={{
+                p: 2,
+                bgcolor: (theme) => theme.palette.mode === "dark" ? "rgba(22, 196, 127, 0.08)" : "#f4f9f6",
+                borderColor: "divider",
+                borderRadius: "8px",
+                display: "flex",
+                justifyContent: "space-around",
+                alignItems: "center"
+              }}>
                 <Box sx={{ textAlign: "center" }}>
                   <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>TOTAL QUANTITY</Typography>
-                  <Typography variant="h6" sx={{ fontWeight: 800, color: "#023020" }}>{totalQty}</Typography>
+                  <Typography variant="h6" sx={{ fontWeight: 800, color: (theme) => theme.palette.mode === "dark" ? theme.palette.primary.light : "#023020" }}>{totalQty}</Typography>
                 </Box>
                 <Divider orientation="vertical" flexItem />
                 <Box sx={{ textAlign: "center" }}>
                   <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>NET WEIGHT (KG)</Typography>
-                  <Typography variant="h6" sx={{ fontWeight: 800, color: "#023020" }}>{formatWeight(netWeight)} kg</Typography>
+                  <Typography variant="h6" sx={{ fontWeight: 800, color: (theme) => theme.palette.mode === "dark" ? theme.palette.primary.light : "#023020" }}>{formatWeight(netWeight)} kg</Typography>
                 </Box>
               </Paper>
             </Grid>

@@ -2,7 +2,8 @@ import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Box, Button, Dialog, DialogTitle, DialogContent, DialogActions,
-  TextField, MenuItem, Grid, IconButton, Chip, Tooltip, Alert, Typography, Divider, Autocomplete
+  TextField, MenuItem, Grid, IconButton, Chip, Tooltip, Alert, Typography, Divider, Autocomplete,
+  ToggleButton, ToggleButtonGroup, Switch
 } from "@mui/material";
 import Add from "@mui/icons-material/Add";
 import Edit from "@mui/icons-material/Edit";
@@ -18,16 +19,24 @@ import api from "../../api/client";
 import PageHeader from "../../components/PageHeader";
 import OrbxGrid from "../../components/tables/OrbxGrid";
 import { formatAmount } from "../../utils/format";
+import { broadcastSync } from "../../utils/syncChannel";
+
+const optionalNumber = z.preprocess((val) => {
+  if (val === "" || val === null || val === undefined) return null;
+  const num = Number(val);
+  return isNaN(num) ? null : num;
+}, z.number().nullish());
 
 const schema = z.object({
   name: z.string().min(1, "Name is required"),
   ledger_code: z.string().nullish(),
-  ledger_type: z.string(),
-  opening_balance: z.coerce.number().default(0),
-  balance_type: z.string(),
+  biometric_id: z.string().nullish(),
+  ledger_type: z.string().nullish(),
+  opening_balance: optionalNumber,
+  balance_type: z.string().nullish(),
   phone: z.string().nullish(),
   mobile: z.string().nullish(),
-  process_id: z.coerce.number().nullish(),
+  process_id: optionalNumber,
   process_ids: z.any().nullish(),
   address: z.string().nullish(),
   city: z.string().nullish(),
@@ -40,8 +49,12 @@ const schema = z.object({
   bank_ifsc: z.string().nullish(),
   designation: z.string().nullish(),
   department: z.string().nullish(),
-  basic_salary: z.coerce.number().nullish(),
+  staff_category: z.string().nullish(),
+  basic_salary: optionalNumber,
+  per_day_salary: optionalNumber,
+  hourly_rate: optionalNumber,
   join_date: z.string().nullish(),
+  is_active: z.boolean().default(true),
 });
 
 type FormData = z.infer<typeof schema>;
@@ -63,10 +76,13 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
   const [deleteId, setDeleteId] = useState<number | null>(null);
   const [photo, setPhoto] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<"active" | "inactive" | "all">("active");
+
+  const queryParam = statusFilter === "active" ? "&is_active=true" : statusFilter === "inactive" ? "&is_active=false" : "";
 
   const { data: ledgers = [], isLoading, refetch } = useQuery({
-    queryKey: ["ledgers", ledgerType],
-    queryFn: async () => (await api.get(`/ledgers/?ledger_type=${ledgerType}&is_active=true`)).data,
+    queryKey: ["ledgers", ledgerType, statusFilter],
+    queryFn: async () => (await api.get(`/ledgers/?ledger_type=${ledgerType}${queryParam}`)).data,
   });
 
   const { data: processes = [] } = useQuery({
@@ -74,54 +90,124 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
     queryFn: async () => (await api.get("/products/processes/all")).data,
   });
 
+  const { data: groups = [] } = useQuery({
+    queryKey: ["ledger-groups"],
+    queryFn: async () => (await api.get("/ledgers/groups")).data,
+  });
+
+  const defaultGroupId = useMemo(() => {
+    if (!groups || groups.length === 0) return 1;
+    if (ledgerType === "Staff") {
+      const found = groups.find((g: any) => g.name.toLowerCase().includes("staff") || g.name.toLowerCase().includes("salary"));
+      return found ? found.id : groups[0].id;
+    }
+    if (ledgerType === "Contractor") {
+      const found = groups.find((g: any) => g.name.toLowerCase().includes("contractor") || g.name.toLowerCase().includes("payable"));
+      return found ? found.id : groups[0].id;
+    }
+    return groups[0].id;
+  }, [groups, ledgerType]);
+
   const { register, handleSubmit, control, reset, watch, setValue, formState: { errors } } = useForm<any>({
     resolver: zodResolver(schema),
-    defaultValues: { ledger_type: ledgerType, balance_type: "Dr", opening_balance: 0 },
+    defaultValues: { ledger_type: ledgerType, balance_type: "Dr", opening_balance: 0, staff_category: "Staff", hourly_rate: 0, is_active: true },
   });
 
   const saveMutation = useMutation({
     mutationFn: async (data: any) => {
-      const payload = { ...data, photo, ledger_type: ledgerType, group_id: 157 };
+      const payload = {
+        ...data,
+        photo,
+        ledger_type: ledgerType,
+        ledger_code: data.ledger_code && String(data.ledger_code).trim() !== "" ? String(data.ledger_code).trim() : null,
+        group_id: Number(data.group_id) || defaultGroupId,
+        process_id: Number(data.process_id) || null,
+        process_ids: data.process_ids || null,
+        opening_balance: data.opening_balance !== "" && data.opening_balance !== null && data.opening_balance !== undefined ? parseFloat(data.opening_balance) : 0,
+        basic_salary: data.basic_salary !== "" && data.basic_salary !== null && data.basic_salary !== undefined ? parseFloat(data.basic_salary) : null,
+        hourly_rate: data.hourly_rate !== "" && data.hourly_rate !== null && data.hourly_rate !== undefined ? parseFloat(data.hourly_rate) : 0,
+        is_active: data.is_active ?? true,
+      };
       const res = editing ? await api.put(`/ledgers/${editing.id}`, payload) : await api.post("/ledgers/", payload);
       const savedLedger = res.data;
-      if (photo) {
-        localStorage.setItem(`ledger_photo_${savedLedger.id}`, photo);
-      } else {
-        localStorage.removeItem(`ledger_photo_${savedLedger.id}`);
-      }
+      // Cleanup any legacy browser storage entry
+      try { localStorage.removeItem(`ledger_photo_${savedLedger.id}`); } catch (e) {}
       return savedLedger;
     },
     onSuccess: () => {
       handleClose();
-      setTimeout(() => {
-        qc.invalidateQueries({ queryKey: ["ledgers", ledgerType], refetchType: "all" });
-      }, 100);
+      qc.invalidateQueries({ queryKey: ["ledgers"] });
+      qc.invalidateQueries({ queryKey: ["ledgers-all"] });
+      broadcastSync([["ledgers"], ["ledgers-all"]]);
     },
     onError: (err: any) => {
-      const msg = err?.response?.data?.detail || err?.message || "Failed to save supplier";
+      const detail = err?.response?.data?.detail;
+      const msg = typeof detail === "string" ? detail : Array.isArray(detail) ? detail.map((d: any) => d.msg).join(", ") : err?.message || "Failed to save record";
       alert(msg);
     },
   });
 
+  const ledgerToDelete = useMemo(() => {
+    return ledgers.find((l: any) => l.id === deleteId);
+  }, [ledgers, deleteId]);
+
   const deleteMutation = useMutation({
     mutationFn: async (id: number) => {
       await api.delete(`/ledgers/${id}`);
-      localStorage.removeItem(`ledger_photo_${id}`);
+      try { localStorage.removeItem(`ledger_photo_${id}`); } catch (e) {}
     },
     onSuccess: () => {
-      qc.setQueryData(["ledgers", ledgerType], (old: any[]) => (old || []).filter((item) => item.id !== deleteId));
+      qc.invalidateQueries({ queryKey: ["ledgers"] });
+      qc.invalidateQueries({ queryKey: ["ledgers-all"] });
       setDeleteId(null);
+      broadcastSync([["ledgers"], ["ledgers-all"]]);
+    },
+    onError: (err: any) => {
+      alert(err?.response?.data?.detail || "Failed to process delete request");
+    },
+  });
+
+  const bulkDeleteMutation = useMutation({
+    mutationFn: async (rows: any[]) => {
+      await Promise.all(
+        rows.map(async (r) => {
+          await api.delete(`/ledgers/${r.id}`);
+          try { localStorage.removeItem(`ledger_photo_${r.id}`); } catch (e) {}
+        })
+      );
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["ledgers"] });
+      qc.invalidateQueries({ queryKey: ["ledgers-all"] });
+      broadcastSync([["ledgers"], ["ledgers-all"]]);
+    },
+    onError: (err: any) => {
+      alert(err?.response?.data?.detail || "Failed to process bulk delete");
+    },
+  });
+
+  const bulkStatusMutation = useMutation({
+    mutationFn: async ({ rows, is_active }: { rows: any[]; is_active: boolean }) => {
+      await Promise.all(rows.map((r) => api.patch(`/ledgers/${r.id}/status`, { is_active })));
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["ledgers"] });
+      qc.invalidateQueries({ queryKey: ["ledgers-all"] });
+      broadcastSync([["ledgers"], ["ledgers-all"]]);
+    },
+    onError: (err: any) => {
+      alert(err?.response?.data?.detail || "Failed to update status of selected records");
     },
   });
 
   const handleOpen = (row?: any) => {
     setEditing(row || null);
     if (row?.id) {
-      setPhoto(row.photo || localStorage.getItem(`ledger_photo_${row.id}`) || null);
+      setPhoto(row.photo || null);
     } else {
       setPhoto(null);
     }
-    reset(row || { ledger_type: ledgerType, balance_type: "Dr", opening_balance: 0 });
+    reset(row ? { ...row, is_active: row.is_active ?? true } : { ledger_type: ledgerType, balance_type: "Dr", opening_balance: 0, staff_category: "Staff", hourly_rate: 0, is_active: true });
     setOpen(true);
   };
 
@@ -132,14 +218,14 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
   };
 
   const colDefs: ColDef[] = [
+    { field: "id", headerName: "ID", width: 80 },
     {
       field: "name",
       headerName: "Name",
       flex: 2,
       minWidth: 180,
       cellRenderer: (p: any) => {
-        const photoKey = `ledger_photo_${p.data?.id}`;
-        const storedPhoto = p.data?.photo || localStorage.getItem(photoKey);
+        const storedPhoto = p.data?.photo;
         return (
           <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, height: "100%" }}>
             {storedPhoto ? (
@@ -170,6 +256,49 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
       }
     },
     { field: "ledger_code", headerName: "Code", width: 100 },
+    { field: "biometric_id", headerName: "Biometric ID", width: 130 },
+    {
+      field: "is_active",
+      headerName: "Status",
+      width: 120,
+      cellRenderer: (p: any) => {
+        const active = p.data?.is_active ?? true;
+        return (
+          <Box
+            onClick={(e) => e.stopPropagation()}
+            sx={{ display: "flex", alignItems: "center", gap: 0.5, height: "100%" }}
+          >
+            <Switch
+              size="small"
+              checked={active}
+              onChange={async (e) => {
+                e.stopPropagation();
+                const newStatus = e.target.checked;
+                try {
+                  await api.patch(`/ledgers/${p.data.id}/status`, { is_active: newStatus });
+                  qc.invalidateQueries({ queryKey: ["ledgers", ledgerType], refetchType: "all" });
+                } catch (err: any) {
+                  const detail = err?.response?.data?.detail;
+                  const msg = typeof detail === "string" ? detail : Array.isArray(detail) ? detail.map((d: any) => d.msg).join(", ") : "Failed to update status";
+                  alert(msg);
+                }
+              }}
+              color="success"
+            />
+            <Typography
+              variant="caption"
+              sx={{
+                fontWeight: 600,
+                color: active ? "success.main" : "text.secondary",
+                fontSize: "0.75rem",
+              }}
+            >
+              {active ? "Active" : "Inactive"}
+            </Typography>
+          </Box>
+        );
+      }
+    },
     { field: "opening_balance", headerName: "Opening Bal.", width: 130, type: "numericColumn",
       valueFormatter: (p) => `₹${formatAmount(p.value)}` },
     { field: "balance_type", headerName: "Type", width: 80,
@@ -187,14 +316,37 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
         return names.length > 0 ? names.join(", ") : "-";
       }
     },
-    ...(ledgerType === "Staff" ? [{ field: "basic_salary", headerName: "Basic Salary", width: 130,
-        valueFormatter: (p: any) => p.value ? `₹${formatAmount(p.value)}` : "-" }] : []),
     {
       headerName: "Actions", width: 100, sortable: false, filter: false,
       cellRenderer: (p: any) => (
-        <Box sx={{ display: "flex", gap: 0.5, alignItems: "center", height: "100%" }}>
-          <Tooltip title="Edit"><IconButton size="small" onClick={() => handleOpen(p.data)}><Edit fontSize="small" /></IconButton></Tooltip>
-          <Tooltip title="Delete"><IconButton size="small" color="error" onClick={() => setDeleteId(p.data.id)}><Delete fontSize="small" /></IconButton></Tooltip>
+        <Box
+          onClick={(e) => e.stopPropagation()}
+          sx={{ display: "flex", gap: 0.5, alignItems: "center", height: "100%" }}
+        >
+          <Tooltip title="Edit">
+            <IconButton
+              size="small"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleOpen(p.data);
+              }}
+            >
+              <Edit fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title="Delete">
+            <IconButton
+              size="small"
+              color="error"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpen(false);
+                setDeleteId(p.data.id);
+              }}
+            >
+              <Delete fontSize="small" />
+            </IconButton>
+          </Tooltip>
         </Box>
       ),
     },
@@ -207,6 +359,28 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
   return (
     <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
       <PageHeader title={title} subtitle={`Manage ${displayName.toLowerCase()} accounts`} breadcrumbs={breadcrumbs} />
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, px: 0.5, py: 0.5 }}>
+        <Typography variant="body2" sx={{ fontWeight: 600, color: "text.secondary" }}>
+          Status:
+        </Typography>
+        <ToggleButtonGroup
+          size="small"
+          value={statusFilter}
+          exclusive
+          onChange={(_, val) => { if (val) setStatusFilter(val); }}
+          sx={{ height: 32 }}
+        >
+          <ToggleButton value="active" sx={{ textTransform: "none", px: 2, py: 0.2, fontSize: "0.75rem", fontWeight: 600 }}>
+            Active
+          </ToggleButton>
+          <ToggleButton value="inactive" sx={{ textTransform: "none", px: 2, py: 0.2, fontSize: "0.75rem", fontWeight: 600 }}>
+            Inactive
+          </ToggleButton>
+          <ToggleButton value="all" sx={{ textTransform: "none", px: 2, py: 0.2, fontSize: "0.75rem", fontWeight: 600 }}>
+            All
+          </ToggleButton>
+        </ToggleButtonGroup>
+      </Box>
       <OrbxGrid
         rowData={ledgers}
         columnDefs={colDefs}
@@ -215,15 +389,31 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
         onRefresh={refetch}
         onAdd={() => handleOpen()}
         addLabel={`Add ${displayName}`}
+        onBulkDelete={async (rows) => {
+          await bulkDeleteMutation.mutateAsync(rows);
+        }}
+        onBulkStatusChange={async (rows, is_active) => {
+          await bulkStatusMutation.mutateAsync({ rows, is_active });
+        }}
       />
 
       <Dialog open={open} onClose={handleClose} maxWidth="md" fullWidth>
-        <form onSubmit={handleSubmit(onSubmit)}>
-          <DialogTitle>{editing ? `Edit ${displayName}` : `Add ${displayName}`}</DialogTitle>
+        <form onSubmit={handleSubmit(onSubmit, (errs) => console.error("Form validation errors:", errs))}>
+          <DialogTitle>{editing ? `Edit ${displayName} (ID: #${editing.id})` : `Add ${displayName}`}</DialogTitle>
           <DialogContent>
             <Grid container spacing={2} sx={{ mt: 0.5 }}>
-              <Grid size={{ xs: 12, sm: 6 }}><TextField {...register("name")} label="Name *" fullWidth error={!!errors.name} helperText={errors.name?.message ? String(errors.name.message) : ""} slotProps={{ inputLabel: { shrink: true } }} /></Grid>
-              <Grid size={{ xs: 12, sm: 6 }}><TextField {...register("ledger_code")} label="Code" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
+              <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("name")} label="Name *" fullWidth error={!!errors.name} helperText={errors.name?.message ? String(errors.name.message) : ""} slotProps={{ inputLabel: { shrink: true } }} /></Grid>
+              <Grid size={{ xs: 6, sm: 4 }}><TextField {...register("ledger_code")} label="Code" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
+              <Grid size={{ xs: 6, sm: 4 }}>
+                <TextField
+                  {...register("biometric_id")}
+                  label="Biometric Machine User ID"
+                  placeholder="e.g. 101 or 1002"
+                  fullWidth
+                  slotProps={{ inputLabel: { shrink: true } }}
+                  helperText="User ID / PIN set on Biometric Machine"
+                />
+              </Grid>
               <Grid size={{ xs: 6, sm: 3 }}><TextField {...register("opening_balance")} label="Opening Balance" type="number" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
               <Grid size={{ xs: 6, sm: 3 }}>
                 <Controller name="balance_type" control={control} render={({ field }) => (
@@ -405,12 +595,51 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
               <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("bank_name")} label="Bank Name" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
               <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("bank_account_no")} label="Account No." fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
               <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("bank_ifsc")} label="IFSC Code" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
+              <Grid size={{ xs: 12, sm: 4 }}>
+                <Controller
+                  name="is_active"
+                  control={control}
+                  render={({ field }) => (
+                    <TextField
+                      {...field}
+                      select
+                      label="Status *"
+                      fullWidth
+                      value={field.value !== false ? "true" : "false"}
+                      onChange={(e) => field.onChange(e.target.value === "true")}
+                      slotProps={{ inputLabel: { shrink: true } }}
+                    >
+                      <MenuItem value="true">Active</MenuItem>
+                      <MenuItem value="false">Inactive</MenuItem>
+                    </TextField>
+                  )}
+                />
+              </Grid>
               {isStaff && (
                 <>
-                  <Grid size={{ xs: 12, sm: 6 }}><TextField {...register("designation")} label="Designation" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
-                  <Grid size={{ xs: 12, sm: 6 }}><TextField {...register("department")} label="Department" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
-                  <Grid size={{ xs: 12, sm: 6 }}><TextField {...register("basic_salary")} label="Basic Salary" type="number" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
-                  <Grid size={{ xs: 12, sm: 6 }}><TextField {...register("join_date")} label="Join Date" type="date" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
+                  <Grid size={{ xs: 12, sm: 4 }}>
+                    <Controller
+                      name="staff_category"
+                      control={control}
+                      render={({ field }) => (
+                        <TextField {...field} select label="Staff Category *" fullWidth slotProps={{ inputLabel: { shrink: true } }}>
+                          <MenuItem value="Staff">Staff (Fixed Monthly Salary)</MenuItem>
+                          <MenuItem value="Labour">Labour (Hour-wise Salary)</MenuItem>
+                        </TextField>
+                      )}
+                    />
+                  </Grid>
+                  <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("designation")} label="Designation" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
+                  <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("department")} label="Department" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
+                  {watch("staff_category") === "Labour" ? (
+                    <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("hourly_rate")} label="Hour-wise Salary (₹ / Hour) *" type="number" fullWidth slotProps={{ inputLabel: { shrink: true } }} helperText="Hourly rate for labor wage calculation" /></Grid>
+                  ) : (
+                    <>
+                      <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("basic_salary")} label="Fixed Basic Salary (₹ / Month)" type="number" fullWidth slotProps={{ inputLabel: { shrink: true } }} helperText="Monthly basic salary" /></Grid>
+                      <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("per_day_salary")} label="Per Day Salary (₹ / Day)" type="number" fullWidth slotProps={{ inputLabel: { shrink: true } }} helperText="Daily wage for attendance" /></Grid>
+                    </>
+                  )}
+                  <Grid size={{ xs: 12, sm: 4 }}><TextField {...register("join_date")} label="Join Date" type="date" fullWidth slotProps={{ inputLabel: { shrink: true } }} /></Grid>
                 </>
               )}
             </Grid>
@@ -422,12 +651,26 @@ export default function LedgerPage({ ledgerType, title, breadcrumbs }: LedgerPag
         </form>
       </Dialog>
 
-      <Dialog open={!!deleteId} onClose={() => setDeleteId(null)} maxWidth="xs">
-        <DialogTitle>Delete {displayName}?</DialogTitle>
-        <DialogContent><Alert severity="warning">This action cannot be undone.</Alert></DialogContent>
+      <Dialog open={!!deleteId} onClose={() => setDeleteId(null)} maxWidth="xs" fullWidth>
+        <DialogTitle sx={{ fontWeight: 700 }}>Delete {displayName}?</DialogTitle>
+        <DialogContent>
+          <Alert severity="error" sx={{ mb: 1.5 }}>
+            Are you sure you want to delete <strong>{ledgerToDelete?.name || `this ${displayName.toLowerCase()}`}</strong>?
+          </Alert>
+          <Typography variant="body2" color="text.secondary">
+            This action cannot be undone. This record will be permanently deleted from the database.
+          </Typography>
+        </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2, gap: 1 }}>
           <Button onClick={() => setDeleteId(null)} variant="outlined">Cancel</Button>
-          <Button color="error" variant="contained" onClick={() => deleteMutation.mutate(deleteId!)} disabled={deleteMutation.isPending}>Delete</Button>
+          <Button
+            color="error"
+            variant="contained"
+            onClick={() => deleteMutation.mutate(deleteId!)}
+            disabled={deleteMutation.isPending}
+          >
+            {deleteMutation.isPending ? "Deleting..." : "Delete"}
+          </Button>
         </DialogActions>
       </Dialog>
 

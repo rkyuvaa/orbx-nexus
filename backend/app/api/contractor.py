@@ -130,6 +130,211 @@ async def list_pending_registers(
     return [dict(r) for r in result.mappings().all()]
 
 
+@router.get("/balance-summary")
+async def contractor_balance_summary(
+    current_user: CurrentUser, db: DBSession,
+    fy: str = Query(default="2026_2027"),
+    from_date: Optional[str] = Query(default=None),
+    to_date: Optional[str] = Query(default=None),
+):
+    """
+    Returns one consolidated row per active Contractor ledger with:
+      - opening_balance / balance_type
+      - advance_paid   (Advance Payment entries)
+      - advance_received (Advance Receipt entries)
+      - job_work_amount  (Job Work Register entries)
+      - job_work_paid    (Job Work Payment entries)
+      - current_balance  = signed_ob + job_work_amount - job_work_paid
+                           - advance_paid + advance_received
+
+    For weekly pay period, filter job_work_entries and advance_payments
+    within from_date / to_date range.
+    """
+    schema = s(fy)
+
+    # Date range filter for job work entries (weekly pay period)
+    jw_date_cond = ""
+    ap_date_cond = ""
+    params: dict = {}
+    if from_date and to_date:
+        jw_date_cond = "AND j.entry_date BETWEEN CAST(:jw_fd AS DATE) AND CAST(:jw_td AS DATE)"
+        ap_date_cond = "AND a.voucher_date BETWEEN CAST(:ap_fd AS DATE) AND CAST(:ap_td AS DATE)"
+        params["jw_fd"] = from_date[:10]
+        params["jw_td"] = to_date[:10]
+        params["ap_fd"] = from_date[:10]
+        params["ap_td"] = to_date[:10]
+
+    query = f"""
+    SELECT
+        l.id                            AS ledger_id,
+        l.name                          AS contractor_name,
+        l.opening_balance,
+        l.balance_type,
+        COALESCE(jw.job_work_amount, 0) AS job_work_amount,
+        COALESCE(jw.job_work_paid,   0) AS job_work_paid,
+        COALESCE(ap.advance_paid,    0) AS advance_paid,
+        COALESCE(ap.advance_received,0) AS advance_received,
+        (
+            CASE
+                WHEN l.balance_type = 'Cr' THEN  l.opening_balance
+                ELSE                             -l.opening_balance
+            END
+            + COALESCE(jw.job_work_amount, 0)
+            - COALESCE(jw.job_work_paid,   0)
+            - COALESCE(ap.advance_paid,    0)
+            + COALESCE(ap.advance_received,0)
+        )                               AS current_balance
+    FROM master.ledgers l
+    LEFT JOIN master.ledger_groups lg ON lg.id = l.group_id
+    LEFT JOIN LATERAL (
+        SELECT
+            SUM(CASE WHEN entry_type = 'Register' THEN amount ELSE 0 END) AS job_work_amount,
+            SUM(CASE WHEN entry_type = 'Payment'  THEN amount ELSE 0 END) AS job_work_paid
+        FROM {schema}.job_work_entries j
+        WHERE j.ledger_id = l.id
+        {jw_date_cond}
+    ) jw ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT
+            SUM(CASE WHEN payment_type = 'Payment' THEN amount ELSE 0 END) AS advance_paid,
+            SUM(CASE WHEN payment_type = 'Receipt' THEN amount ELSE 0 END) AS advance_received
+        FROM {schema}.advance_payments a
+        WHERE a.ledger_id = l.id AND a.ledger_type = 'Contractor'
+        {ap_date_cond}
+    ) ap ON TRUE
+    WHERE (l.ledger_type = 'Contractor' OR lg.name LIKE '%Contractor%') AND l.is_active = TRUE
+    ORDER BY l.name
+    """
+    result = await db.execute(text(query), params)
+    rows = []
+    for r in result.mappings().all():
+        row = dict(r)
+        row["opening_balance"]  = float(row["opening_balance"]  or 0)
+        row["job_work_amount"]  = float(row["job_work_amount"]  or 0)
+        row["job_work_paid"]    = float(row["job_work_paid"]    or 0)
+        row["advance_paid"]     = float(row["advance_paid"]     or 0)
+        row["advance_received"] = float(row["advance_received"] or 0)
+        row["current_balance"]  = float(row["current_balance"]  or 0)
+        rows.append(row)
+    return rows
+
+
+@router.get("/transactions")
+async def contractor_transactions(
+    current_user: CurrentUser, db: DBSession, ledger_id: int = Query(...), fy: str = Query(default="2026_2027")
+):
+    """
+    Returns all transaction records (Job Work Register, Job Work Payment, Advance Payment, Advance Receipt)
+    along with Opening Balance for a given contractor to show in the transaction summary modal.
+    """
+    schema = s(fy)
+
+    # 0. Fetch Ledger Opening Balance
+    l_res = await db.execute(
+        text("SELECT opening_balance, balance_type FROM master.ledgers WHERE id = :lid"),
+        {"lid": ledger_id}
+    )
+    l_row = l_res.first()
+    ob_val = float(l_row.opening_balance or 0) if l_row else 0.0
+    ob_type = l_row.balance_type if l_row else "Cr"
+    
+    # 1. Fetch Job Work entries (Register = Cr, Payment = Dr)
+    jw_query = f"""
+    SELECT 
+        j.id,
+        j.entry_no AS doc_no,
+        j.entry_date::text AS date,
+        j.created_at::text AS created_at,
+        j.entry_type AS category,
+        j.amount,
+        j.quantity,
+        p.name AS product_name,
+        pr.name AS process_name,
+        j.narration
+    FROM {schema}.job_work_entries j
+    LEFT JOIN master.products p ON p.id = j.product_id
+    LEFT JOIN master.processes pr ON pr.id = j.process_id
+    WHERE j.ledger_id = :lid
+    """
+    jw_res = await db.execute(text(jw_query), {"lid": ledger_id})
+    jw_rows = []
+    for r in jw_res.mappings().all():
+        row = dict(r)
+        row["amount"] = float(row["amount"] or 0)
+        row["created_at"] = row["created_at"] or ""
+        # Register increases liability (Cr), Payment reduces liability (Dr)
+        row["dr_cr"] = "Cr" if row["category"] == "Register" else "Dr"
+        jw_rows.append(row)
+
+    # 2. Fetch Advance Payment entries (Payment = Dr, Receipt = Cr)
+    adv_query = f"""
+    SELECT 
+        a.id,
+        a.voucher_no AS doc_no,
+        a.voucher_date::text AS date,
+        a.created_at::text AS created_at,
+        CASE WHEN a.payment_type = 'Payment' THEN 'Advance Payment' ELSE 'Advance Receipt' END AS category,
+        a.amount,
+        0 AS quantity,
+        NULL AS product_name,
+        NULL AS process_name,
+        a.narration,
+        CASE WHEN a.payment_type = 'Payment' THEN 'Dr' ELSE 'Cr' END AS dr_cr
+    FROM {schema}.advance_payments a
+    WHERE a.ledger_id = :lid AND a.ledger_type = 'Contractor'
+    """
+    adv_res = await db.execute(text(adv_query), {"lid": ledger_id})
+    adv_rows = []
+    for r in adv_res.mappings().all():
+        row = dict(r)
+        row["amount"] = float(row["amount"] or 0)
+        row["created_at"] = row["created_at"] or ""
+        adv_rows.append(row)
+
+    # Combine chronologically ASC by date, created_at timestamp, and id
+    all_txs = sorted(jw_rows + adv_rows, key=lambda x: (x["date"], x["created_at"], x["id"]))
+
+
+    # Signed initial balance: Cr is positive liability, Dr is negative
+    running_bal = ob_val if ob_type == "Cr" else -ob_val
+
+    tx_list = []
+    # Add Opening Balance entry if ob_val > 0
+    if ob_val > 0:
+        tx_list.append({
+            "id": 0,
+            "date": "-",
+            "doc_no": "OPENING",
+            "category": "Opening Balance",
+            "amount": ob_val,
+            "dr_cr": ob_type,
+            "quantity": 0,
+            "product_name": None,
+            "process_name": None,
+            "running_balance": running_bal,
+            "bal_type": "Cr" if running_bal >= 0 else "Dr"
+        })
+
+    for tx in all_txs:
+        # Cr increases liability (+), Dr decreases liability (-)
+        if tx["dr_cr"] == "Cr":
+            running_bal += tx["amount"]
+        else:
+            running_bal -= tx["amount"]
+
+        tx_list.append({
+            **tx,
+            "running_balance": running_bal,
+            "bal_type": "Cr" if running_bal >= 0 else "Dr"
+        })
+
+    # Return ASC (chronological progression from initial to final balance)
+    return tx_list
+
+
+
+
+
 def parse_date_iso(date_str: str | None) -> str:
     if not date_str:
         return str(date.today())

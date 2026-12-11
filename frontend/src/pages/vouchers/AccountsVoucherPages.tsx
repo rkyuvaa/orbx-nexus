@@ -15,10 +15,10 @@ import { ColDef } from "../../components/tables/OrbxGrid";
 import api from "../../api/client";
 import PageHeader from "../../components/PageHeader";
 import OrbxGrid from "../../components/tables/OrbxGrid";
-import { useAuthStore } from "../../store";
+import { useAuthStore, useCompanyStore } from "../../store";
 import { LazyAutocomplete } from "../../components/LazyAutocomplete";
 import { toWords } from "../../utils/numberToWords";
-import { COMMON_PRINT_CSS, getPageSizeCSS } from "../../utils/printStyles";
+import { COMMON_PRINT_CSS, getPageSizeCSS, getCompanyLogoHtml, PRINT_TRIGGER_SCRIPT, getGlobalPrintFooterHtml } from "../../utils/printStyles";
 import { formatAmount } from "../../utils/format";
 
 const today = new Date().toISOString().split("T")[0];
@@ -47,6 +47,16 @@ function AccountsVoucherPage({ voucherType }: { voucherType: string }) {
   const deleteMutation = useMutation({
     mutationFn: (id: number) => api.delete(`/vouchers/${id}?fy=${activeFY}`),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["vouchers"] }),
+  });
+
+  const bulkDeleteMutation = useMutation({
+    mutationFn: async (rows: any[]) => {
+      await Promise.all(rows.map((r) => api.delete(`/vouchers/${r.id}?fy=${activeFY}`)));
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["vouchers"] }),
+    onError: (err: any) => {
+      alert(err?.response?.data?.detail || "Failed to delete selected vouchers");
+    },
   });
 
   const handlePrintSingleVoucher = async (row: any) => {
@@ -79,12 +89,8 @@ function AccountsVoucherPage({ voucherType }: { voucherType: string }) {
       } catch (e) {}
     }
 
-    const logoBase64 = localStorage.getItem("company_logo");
-    const logoHtml = (printConfig.showLogo && logoBase64)
-      ? `<img src="${logoBase64}" />`
-      : "";
-
-    const compData = Array.isArray(companyData) ? companyData[0] : companyData;
+    const compData = (Array.isArray(companyData) ? companyData[0] : companyData) || useCompanyStore.getState().company;
+    const logoHtml = getCompanyLogoHtml(printConfig.showLogo, compData);
     const cName = compData?.name || compData?.company_name || "SRI METAL";
     const cAddress = compData?.address || [compData?.address_line1, compData?.address_line2].filter(Boolean).join(", ") || "";
     const cCityStatePin = [compData?.city, compData?.state, compData?.pincode].filter(Boolean).join(" - ");
@@ -265,12 +271,8 @@ function AccountsVoucherPage({ voucherType }: { voucherType: string }) {
               </div>
             </div>
           </div>
-          <script>
-            window.onload = function() {
-              window.print();
-              setTimeout(function() { window.close(); }, 500);
-            };
-          </script>
+          ${getGlobalPrintFooterHtml()}
+          ${PRINT_TRIGGER_SCRIPT}
         </body>
       </html>
     `);
@@ -313,6 +315,9 @@ function AccountsVoucherPage({ voucherType }: { voucherType: string }) {
         onRefresh={refetch}
         onAdd={handleOpenNewVoucher}
         addLabel={voucherType === "Misc. Expenses" ? "New Expense Entry" : `New ${voucherType}`}
+        onBulkDelete={async (rows) => {
+          await bulkDeleteMutation.mutateAsync(rows);
+        }}
       />
       <AccountsVoucherDialog
         open={open}
@@ -501,12 +506,12 @@ function AccountsVoucherDialog({ open, onClose, voucherType }: AccountsVoucherDi
             {isToolMode ? (
               <Grid size={{ xs: 12 }}>
                 <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mb: 1, mt: 1 }}>
-                  <Typography sx={{ fontWeight: 600, color: "#023020" }} variant="subtitle2">Tools List Master</Typography>
-                  <Button size="small" startIcon={<Add />} onClick={addItemLine} sx={{ color: "#023020", fontWeight: 700 }}>Add Line</Button>
+                  <Typography sx={{ fontWeight: 600, color: "text.primary" }} variant="subtitle2">Tools List Master</Typography>
+                  <Button size="small" startIcon={<Add />} onClick={addItemLine} sx={{ color: "primary.main", fontWeight: 700 }}>Add Line</Button>
                 </Box>
                 <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: "8px" }}>
                   <Table size="small">
-                    <TableHead sx={{ bgcolor: "#f4f9f6" }}>
+                    <TableHead>
                       <TableRow>
                         <TableCell sx={{ minWidth: 260, fontWeight: 700 }}>Tool / Item Name *</TableCell>
                         <TableCell sx={{ width: 120, minWidth: 120, fontWeight: 700 }} align="right">Qty *</TableCell>
@@ -567,7 +572,7 @@ function AccountsVoucherDialog({ open, onClose, voucherType }: AccountsVoucherDi
                   </Table>
                 </TableContainer>
                 <Box sx={{ display: "flex", justifyContent: "flex-end", mt: 1.5, pr: 1 }}>
-                  <Typography variant="subtitle1" sx={{ fontWeight: 700, color: "#023020" }}>
+                  <Typography variant="subtitle1" sx={{ fontWeight: 700, color: (theme) => theme.palette.mode === "dark" ? "primary.light" : "#023020" }}>
                     Total Amount: ₹{formatAmount(totalItemAmount)}
                   </Typography>
                 </Box>
@@ -575,8 +580,8 @@ function AccountsVoucherDialog({ open, onClose, voucherType }: AccountsVoucherDi
             ) : (
               <Grid size={{ xs: 12 }}>
                 <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mb: 1, mt: 1 }}>
-                  <Typography sx={{ fontWeight: 600, color: "#023020" }} variant="subtitle2">Ledger Lines</Typography>
-                  <Button size="small" startIcon={<Add />} onClick={addLine} sx={{ color: "#023020", fontWeight: 700 }}>Add Line</Button>
+                  <Typography sx={{ fontWeight: 600, color: "text.primary" }} variant="subtitle2">Ledger Lines</Typography>
+                  <Button size="small" startIcon={<Add />} onClick={addLine} sx={{ color: "primary.main", fontWeight: 700 }}>Add Line</Button>
                 </Box>
                 {lines.map((line, i) => (
                   <Paper key={i} sx={{ p: 1.5, mb: 1, display: "flex", gap: 1.5, alignItems: "center" }} variant="outlined">

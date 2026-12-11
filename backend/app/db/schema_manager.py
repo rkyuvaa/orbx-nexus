@@ -157,9 +157,105 @@ CREATE TABLE IF NOT EXISTS {schema}.labour_bills (
     is_paid BOOLEAN DEFAULT FALSE,
     payment_date DATE,
     freight_items JSONB DEFAULT '[]'::jsonb,
+    customer_name VARCHAR(200),
+    customer_address TEXT,
+    customer_city VARCHAR(100),
+    customer_state VARCHAR(100),
+    customer_pincode VARCHAR(20),
+    customer_phone VARCHAR(50),
+    customer_gstin VARCHAR(50),
     created_by INTEGER,
     created_at TIMESTAMP DEFAULT NOW(),
     updated_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.job_work_bills (
+    id SERIAL PRIMARY KEY,
+    bill_no VARCHAR(50) UNIQUE NOT NULL,
+    bill_date DATE NOT NULL,
+    ledger_id INTEGER NOT NULL,
+    inward_id INTEGER,
+    inward_ids JSONB DEFAULT '[]'::jsonb,
+    outward_ids JSONB DEFAULT '[]'::jsonb,
+    product_id INTEGER,
+    process_id INTEGER,
+    quantity NUMERIC(15,3) DEFAULT 0,
+    rate NUMERIC(15,2) DEFAULT 0,
+    amount NUMERIC(15,2) DEFAULT 0,
+    gst_percent NUMERIC(5,2) DEFAULT 0,
+    gst_amount NUMERIC(15,2) DEFAULT 0,
+    cgst_percent NUMERIC(5,2) DEFAULT 0,
+    cgst_amount NUMERIC(15,2) DEFAULT 0,
+    sgst_percent NUMERIC(5,2) DEFAULT 0,
+    sgst_amount NUMERIC(15,2) DEFAULT 0,
+    round_off NUMERIC(15,2) DEFAULT 0,
+    net_amount NUMERIC(15,2) DEFAULT 0,
+    total_amount NUMERIC(15,2) DEFAULT 0,
+    narration TEXT,
+    dispatch_through VARCHAR(255),
+    items JSONB DEFAULT '[]'::jsonb,
+    freight_items JSONB DEFAULT '[]'::jsonb,
+    is_paid BOOLEAN DEFAULT FALSE,
+    payment_status VARCHAR(20) DEFAULT 'UNPAID',
+    paid_amount NUMERIC(15,2) DEFAULT 0,
+    pending_amount NUMERIC(15,2) DEFAULT 0,
+    payment_date DATE,
+    customer_name VARCHAR(200),
+    customer_address TEXT,
+    customer_city VARCHAR(100),
+    customer_state VARCHAR(100),
+    customer_pincode VARCHAR(20),
+    customer_phone VARCHAR(50),
+    customer_gstin VARCHAR(50),
+    created_by INTEGER,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.job_work_bill_lines (
+    id SERIAL PRIMARY KEY,
+    bill_id INTEGER NOT NULL REFERENCES {schema}.job_work_bills(id) ON DELETE CASCADE,
+    inward_id INTEGER,
+    outward_id INTEGER,
+    process_id INTEGER,
+    process_name VARCHAR(200),
+    process_code VARCHAR(50),
+    process_rate NUMERIC(15,4) DEFAULT 0,
+    uom_symbol VARCHAR(20),
+    billable_quantity NUMERIC(15,3) DEFAULT 0,
+    process_amount NUMERIC(15,2) DEFAULT 0,
+    rate_snapshot NUMERIC(15,4) DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.job_work_bill_payments (
+    id SERIAL PRIMARY KEY,
+    bill_id INTEGER NOT NULL REFERENCES {schema}.job_work_bills(id) ON DELETE CASCADE,
+    payment_date DATE NOT NULL,
+    payment_mode VARCHAR(50) DEFAULT 'Bank Transfer',
+    amount NUMERIC(15,2) DEFAULT 0,
+    notes TEXT,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.purchase_payments (
+    id SERIAL PRIMARY KEY,
+    payment_no VARCHAR(50) NOT NULL,
+    payment_date DATE NOT NULL,
+    ledger_id INTEGER,
+    payment_mode VARCHAR(50) DEFAULT 'Bank Transfer',
+    amount NUMERIC(15,2) DEFAULT 0,
+    notes TEXT,
+    created_by INTEGER,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.purchase_payment_lines (
+    id SERIAL PRIMARY KEY,
+    payment_id INTEGER NOT NULL REFERENCES {schema}.purchase_payments(id) ON DELETE CASCADE,
+    movement_id INTEGER NOT NULL REFERENCES {schema}.stock_item_movements(id) ON DELETE CASCADE,
+    allocated_amount NUMERIC(15,2) DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS {schema}.salary_vouchers (
@@ -169,8 +265,16 @@ CREATE TABLE IF NOT EXISTS {schema}.salary_vouchers (
     ledger_id INTEGER NOT NULL,
     month INTEGER NOT NULL,
     year INTEGER NOT NULL,
+    pay_period_type VARCHAR(20) DEFAULT 'Monthly',
+    from_date DATE,
+    to_date DATE,
+    pay_type VARCHAR(20) DEFAULT 'Daily',
     days_worked NUMERIC(5,1) DEFAULT 0,
+    total_hours NUMERIC(15,2) DEFAULT 0,
+    hourly_rate NUMERIC(15,2) DEFAULT 0,
     basic_salary NUMERIC(15,2) DEFAULT 0,
+    per_day_salary NUMERIC(15,2) DEFAULT 0,
+    payable_amount NUMERIC(15,2) DEFAULT 0,
     allowances NUMERIC(15,2) DEFAULT 0,
     deductions NUMERIC(15,2) DEFAULT 0,
     net_salary NUMERIC(15,2) DEFAULT 0,
@@ -221,6 +325,7 @@ CREATE TABLE IF NOT EXISTS {schema}.biometric_entries (
     punch_in TIME,
     punch_out TIME,
     hours_worked NUMERIC(5,2),
+    ot_hours NUMERIC(5,2) DEFAULT 0,
     status VARCHAR(20) DEFAULT 'Present',  -- Present, Absent, Half Day, Holiday
     device_log_id VARCHAR(100),
     created_at TIMESTAMP DEFAULT NOW()
@@ -260,9 +365,6 @@ async def ensure_master_schema(engine: AsyncEngine):
     """Create master schema if it doesn't exist."""
     async with engine.begin() as conn:
         await conn.execute(text("CREATE SCHEMA IF NOT EXISTS master"))
-        await conn.execute(text("ALTER TABLE master.processes ADD COLUMN IF NOT EXISTS gst_percent NUMERIC(5,2) DEFAULT 0.0"))
-        await conn.execute(text("ALTER TABLE master.processes ADD COLUMN IF NOT EXISTS process_ids VARCHAR(200)"))
-        await conn.commit()
 
 
 async def ensure_year_schema(year_str: str, engine: AsyncEngine):
@@ -311,6 +413,22 @@ async def ensure_year_schema(year_str: str, engine: AsyncEngine):
         ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS round_off NUMERIC(15,2) DEFAULT 0;
         ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS net_amount NUMERIC(15,2) DEFAULT 0;
         ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS freight_items JSONB DEFAULT '[]'::jsonb;
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS inward_ids JSONB DEFAULT '[]'::jsonb;
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS outward_ids JSONB DEFAULT '[]'::jsonb;
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS customer_name VARCHAR(200);
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS customer_address TEXT;
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS customer_city VARCHAR(100);
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS customer_state VARCHAR(100);
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS customer_pincode VARCHAR(20);
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(50);
+        ALTER TABLE {schema}.labour_bills ADD COLUMN IF NOT EXISTS customer_gstin VARCHAR(50);
+        ALTER TABLE {schema}.job_work_bills ADD COLUMN IF NOT EXISTS customer_name VARCHAR(200);
+        ALTER TABLE {schema}.job_work_bills ADD COLUMN IF NOT EXISTS customer_address TEXT;
+        ALTER TABLE {schema}.job_work_bills ADD COLUMN IF NOT EXISTS customer_city VARCHAR(100);
+        ALTER TABLE {schema}.job_work_bills ADD COLUMN IF NOT EXISTS customer_state VARCHAR(100);
+        ALTER TABLE {schema}.job_work_bills ADD COLUMN IF NOT EXISTS customer_pincode VARCHAR(20);
+        ALTER TABLE {schema}.job_work_bills ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(50);
+        ALTER TABLE {schema}.job_work_bills ADD COLUMN IF NOT EXISTS customer_gstin VARCHAR(50);
         ALTER TABLE {schema}.stock_item_movements ALTER COLUMN movement_type TYPE VARCHAR(15);
         ALTER TABLE {schema}.stock_item_movements ADD COLUMN IF NOT EXISTS location_id INTEGER;
         ALTER TABLE {schema}.stock_item_movements ADD COLUMN IF NOT EXISTS to_location_id INTEGER;
@@ -348,9 +466,26 @@ async def ensure_year_schema(year_str: str, engine: AsyncEngine):
             created_at    TIMESTAMP DEFAULT NOW(),
             updated_at    TIMESTAMP DEFAULT NOW()
         );
+        CREATE TABLE IF NOT EXISTS {schema}.purchase_payments (
+            id SERIAL PRIMARY KEY,
+            payment_no VARCHAR(50) NOT NULL,
+            payment_date DATE NOT NULL,
+            ledger_id INTEGER,
+            payment_mode VARCHAR(50) DEFAULT 'Bank Transfer',
+            amount NUMERIC(15,2) DEFAULT 0,
+            notes TEXT,
+            created_by INTEGER,
+            created_at TIMESTAMP DEFAULT NOW()
+        );
+        CREATE TABLE IF NOT EXISTS {schema}.purchase_payment_lines (
+            id SERIAL PRIMARY KEY,
+            payment_id INTEGER NOT NULL REFERENCES {schema}.purchase_payments(id) ON DELETE CASCADE,
+            movement_id INTEGER NOT NULL REFERENCES {schema}.stock_item_movements(id) ON DELETE CASCADE,
+            allocated_amount NUMERIC(15,2) DEFAULT 0,
+            created_at TIMESTAMP DEFAULT NOW()
+        );
         """
         await conn.execute(text(alter_ddl))
-        await conn.commit()
 
     return schema
 

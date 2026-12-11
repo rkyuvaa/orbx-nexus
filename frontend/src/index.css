@@ -16,7 +16,7 @@ html, body, #root {
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Custom Scrollbars */
+/* Theme-Aware Custom Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -25,20 +25,115 @@ html, body, #root {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: var(--color-border, rgba(128, 128, 128, 0.25));
   border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(22, 196, 127, 0.4);
+  background: var(--color-accent, rgba(22, 196, 127, 0.5));
 }
 
-/* Force all disabled inputs, labels, and text elements to render with full opacity */
+/* Refined disabled state: maintain readability with proper disabled contrast */
 .Mui-disabled,
 .MuiInputBase-input.Mui-disabled,
 .MuiInputLabel-root.Mui-disabled,
 .MuiFormLabel-root.Mui-disabled,
 .MuiTypography-root.Mui-disabled,
 .MuiButtonBase-root.Mui-disabled {
-  opacity: 1 !important;
-  -webkit-text-fill-color: currentColor !important;
+  opacity: 0.75;
 }
+
+/* =========================================================================
+   GLOBAL ORBX BRANDED PRINT FOOTER & DYNAMIC PAGE NUMBERING
+   ========================================================================= */
+@page {
+  @bottom-left {
+    content: "Powered by OrbX | orbx.in";
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 8pt;
+    font-weight: 500;
+    color: #555555;
+    vertical-align: bottom;
+    padding-bottom: 0;
+  }
+  @bottom-right {
+    content: "Pages " counter(page) "/" counter(pages);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 8pt;
+    font-weight: 500;
+    color: #555555;
+    vertical-align: bottom;
+    padding-bottom: 0;
+  }
+}
+
+.orbx-global-print-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 8pt;
+  font-weight: 500;
+  color: #555555;
+  box-sizing: border-box;
+}
+
+@media screen {
+  .orbx-global-print-footer {
+    width: 100%;
+    margin-top: 25px;
+    padding: 8px 10px;
+    border-top: 0.5px solid #e0e0e0;
+  }
+}
+
+@media print {
+  html, body {
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .orbx-global-print-footer {
+    position: fixed !important;
+    bottom: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    width: 100% !important;
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: center !important;
+    background: transparent !important;
+    padding: 0 4px !important;
+    box-sizing: border-box !important;
+    z-index: 999999 !important;
+    height: 18px !important;
+    line-height: 18px !important;
+  }
+  table.items-table tfoot.orbx-print-spacer,
+  tfoot.orbx-print-spacer {
+    display: table-footer-group !important;
+    page-break-inside: avoid !important;
+  }
+  table.items-table tfoot.orbx-print-spacer tr,
+  table.items-table tfoot.orbx-print-spacer tr td,
+  tfoot.orbx-print-spacer tr,
+  tfoot.orbx-print-spacer tr td {
+    height: 25px !important;
+    border: none !important;
+    background: transparent !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    visibility: hidden !important;
+  }
+  .footer-info, .orbx-screen-footer, .no-print-footer, .footer {
+    display: none !important;
+  }
+}
+
+@supports (display: -webkit-box) and (not (-moz-appearance: none)) {
+  @media print {
+    .orbx-global-print-footer {
+      display: none !important;
+    }
+  }
+}
+
+
