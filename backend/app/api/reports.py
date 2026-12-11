@@ -70,12 +70,36 @@ async def dashboard_summary(
         for r in process_flow_result.mappings().all()
     ]
 
+    # ── FY totals for performance rings ──
+    fy_totals_result = await db.execute(
+        text(
+            f"SELECT "
+            f"  (SELECT COALESCE(SUM(wt), 0) FROM ("
+            f"     SELECT COALESCE(NULLIF(si.total_weight, 0), si.weight, 0) AS wt FROM {schema}.stock_inward si WHERE jsonb_array_length(COALESCE(si.items, '[]'::jsonb)) = 0 "
+            f"     UNION ALL "
+            f"     SELECT COALESCE((item->>'total_weight')::numeric, (item->>'weight')::numeric, 0) AS wt FROM {schema}.stock_inward si, jsonb_array_elements(COALESCE(si.items, '[]'::jsonb)) AS item WHERE jsonb_array_length(COALESCE(si.items, '[]'::jsonb)) > 0"
+            f"   ) ti) AS total_inward_weight,"
+            f"  (SELECT COALESCE(SUM(wt), 0) FROM ("
+            f"     SELECT COALESCE(NULLIF(so.total_weight, 0), so.weight, 0) AS wt FROM {schema}.stock_outward so WHERE jsonb_array_length(COALESCE(so.items, '[]'::jsonb)) = 0 "
+            f"     UNION ALL "
+            f"     SELECT COALESCE((item->>'total_weight')::numeric, (item->>'weight')::numeric, 0) AS wt FROM {schema}.stock_outward so, jsonb_array_elements(COALESCE(so.items, '[]'::jsonb)) AS item WHERE jsonb_array_length(COALESCE(so.items, '[]'::jsonb)) > 0"
+            f"   ) to_) AS total_outward_weight,"
+            f"  (SELECT COALESCE(SUM(total_amount), 0) FROM {schema}.job_work_bills) AS total_invoiced,"
+            f"  (SELECT COALESCE(SUM(COALESCE(paid_amount, 0)), 0) FROM {schema}.job_work_bills) AS total_collected"
+        )
+    )
+    fy_totals = fy_totals_result.mappings().one()
+
     return {
         "today_vouchers": int(row["today_vouchers"] or 0),
         "pending_bills": float(row["pending_bills"] or 0),
         "pending_inward": int(row["pending_inward"] or 0),
         "today_production": float(row["today_production"] or 0),
         "process_chart": process_chart,
+        "total_inward_weight": float(fy_totals["total_inward_weight"] or 0),
+        "total_outward_weight": float(fy_totals["total_outward_weight"] or 0),
+        "total_invoiced": float(fy_totals["total_invoiced"] or 0),
+        "total_collected": float(fy_totals["total_collected"] or 0),
     }
 
 

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Box, Grid, Card, CardContent, Typography, Skeleton, Chip, useTheme,
@@ -15,7 +16,7 @@ import {
 import { alpha } from "@mui/material/styles";
 import api from "../../api/client";
 import { useAuthStore } from "../../store";
-import { formatAmount } from "../../utils/format";
+import { formatAmount, formatWeight } from "../../utils/format";
 
 const ACCENT = "#00a86b";
 
@@ -25,6 +26,70 @@ interface DashboardData {
   pending_inward: number;
   today_production: number;
   process_chart: { day: string; inward_qty: number; outward_qty: number; inward_weight: number; outward_weight: number }[];
+  total_inward_weight: number;
+  total_outward_weight: number;
+  total_invoiced: number;
+  total_collected: number;
+}
+
+/* Animated SVG performance ring — animates from 0 to pct on mount / data change */
+function RingChart({
+  size = 150, stroke = 13, pct, color, trackColor, centerTop, centerBottom, bottomLabel, subLabel,
+}: {
+  size?: number; stroke?: number; pct: number;
+  color: string; trackColor: string;
+  centerTop: string; centerBottom: string; bottomLabel: string; subLabel?: string;
+}) {
+  const [anim, setAnim] = useState(0);
+  const r = (size - stroke) / 2;
+  const circ = 2 * Math.PI * r;
+  const clamped = Math.max(0, Math.min(100, pct));
+
+  useEffect(() => {
+    setAnim(0);
+    const raf = requestAnimationFrame(() => {
+      const t0 = performance.now();
+      const dur = 1200;
+      const tick = (t: number) => {
+        const k = Math.min(1, (t - t0) / dur);
+        const eased = 1 - Math.pow(1 - k, 3); // easeOutCubic
+        setAnim(eased * clamped);
+        if (k < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [clamped]);
+
+  return (
+    <Box sx={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+      <Box sx={{ position: "relative", width: size, height: size }}>
+        <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
+          <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={trackColor} strokeWidth={stroke} />
+          <circle
+            cx={size / 2} cy={size / 2} r={r} fill="none"
+            stroke={color} strokeWidth={stroke} strokeLinecap="round"
+            strokeDasharray={circ}
+            strokeDashoffset={circ * (1 - anim / 100)}
+            style={{ transition: "stroke-dashoffset 0.05s linear", filter: `drop-shadow(0 0 6px ${alpha(color, 0.6)})` }}
+          />
+        </svg>
+        <Box sx={{
+          position: "absolute", inset: 0, display: "flex", flexDirection: "column",
+          alignItems: "center", justifyContent: "center", textAlign: "center",
+        }}>
+          <Typography variant="h6" sx={{ fontWeight: 800, lineHeight: 1, color }}>{centerTop}</Typography>
+          <Typography variant="caption" color="text.secondary" sx={{ fontSize: "0.65rem", mt: 0.3 }}>
+            {centerBottom}
+          </Typography>
+        </Box>
+      </Box>
+      <Typography variant="body2" sx={{ fontWeight: 600, mt: 1, fontSize: "0.8rem" }}>{bottomLabel}</Typography>
+      {subLabel && (
+        <Typography variant="caption" color="text.disabled" sx={{ fontSize: "0.65rem" }}>{subLabel}</Typography>
+      )}
+    </Box>
+  );
 }
 
 function KPICard({ title, value, subtitle, icon, trend, color = ACCENT, loading }: {
@@ -182,26 +247,58 @@ export default function DashboardPage() {
 
         <Grid size={{ xs: 12, lg: 4 }}>
           <Card variant="outlined" sx={{ height: "100%", borderRadius: 2 }}>
-            <CardContent sx={{ p: 2.5 }}>
-              <Typography variant="h6" sx={{ fontWeight: 700, mb: 0.5 }}>
-                Daily Weight Flow
-              </Typography>
-              <Typography variant="body2" color="text.secondary" sx={{ mb: 2.5 }}>
-                Inward Weight vs Outward Weight (Kgs)
-              </Typography>
+            <CardContent sx={{ p: 2.5, display: "flex", flexDirection: "column", height: "100%" }}>
+              <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", mb: 1 }}>
+                <Box>
+                  <Typography variant="h6" sx={{ fontWeight: 700 }}>
+                    Performance Rings
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    FY {fyLabel} totals
+                  </Typography>
+                </Box>
+                <Chip
+                  label={`FY ${fyLabel}`}
+                  size="small"
+                  sx={{
+                    bgcolor: isDark ? "rgba(74, 222, 128, 0.15)" : "#f0fdf4",
+                    color: isDark ? "#4ade80" : "#0f5132",
+                    fontWeight: 700,
+                  }}
+                />
+              </Box>
               {isLoading ? (
-                <Skeleton variant="rectangular" height={240} sx={{ borderRadius: 2 }} />
+                <Skeleton variant="rectangular" height={280} sx={{ borderRadius: 2 }} />
               ) : (
-                <ResponsiveContainer width="100%" height={240}>
-                  <BarChart data={(data?.process_chart || []).slice(-10)} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={isDark ? "rgba(255,255,255,0.08)" : "#e2e8f0"} />
-                    <XAxis dataKey="day" tick={{ fontSize: 10, fill: isDark ? "#94a3b8" : "#64748b" }} />
-                    <YAxis tick={{ fontSize: 10, fill: isDark ? "#94a3b8" : "#64748b" }} />
-                    <Tooltip {...ttStyle} formatter={(v: number) => [`${v.toLocaleString()} kg`, ""]} />
-                    <Bar dataKey="inward_weight" name="Inward Wt" fill={isDark ? "#4ade80" : "#0f5132"} radius={[4, 4, 0, 0]} maxBarSize={22} />
-                    <Bar dataKey="outward_weight" name="Outward Wt" fill={isDark ? "#38bdf8" : "#0288d1"} radius={[4, 4, 0, 0]} maxBarSize={22} />
-                  </BarChart>
-                </ResponsiveContainer>
+                <Box sx={{
+                  display: "flex", flexWrap: "wrap", justifyContent: "space-around",
+                  alignItems: "center", flex: 1, gap: 1, py: 1,
+                }}>
+                  <RingChart
+                    size={128}
+                    pct={data && (data.total_inward_weight + data.total_outward_weight) > 0
+                      ? (data.total_inward_weight / (data.total_inward_weight + data.total_outward_weight)) * 100
+                      : 0}
+                    color={isDark ? "#4ade80" : "#0f5132"}
+                    trackColor={isDark ? "rgba(56, 189, 248, 0.25)" : "rgba(2, 136, 209, 0.18)"}
+                    centerTop={`${data && (data.total_inward_weight + data.total_outward_weight) > 0
+                      ? Math.round((data.total_inward_weight / (data.total_inward_weight + data.total_outward_weight)) * 100)
+                      : 0}%`}
+                    centerBottom="Inward share"
+                    bottomLabel="Weight Flow"
+                    subLabel={`In ${formatWeight(data?.total_inward_weight ?? 0)} / Out ${formatWeight(data?.total_outward_weight ?? 0)} kg`}
+                  />
+                  <RingChart
+                    size={128}
+                    pct={data && data.total_invoiced > 0 ? (data.total_collected / data.total_invoiced) * 100 : 0}
+                    color="#7c4dff"
+                    trackColor={isDark ? "rgba(237, 108, 2, 0.25)" : "rgba(237, 108, 2, 0.18)"}
+                    centerTop={`${data && data.total_invoiced > 0 ? Math.round((data.total_collected / data.total_invoiced) * 100) : 0}%`}
+                    centerBottom="Collected"
+                    bottomLabel="Invoice vs Payment"
+                    subLabel={`₹${formatAmount(data?.total_collected ?? 0)} of ₹${formatAmount(data?.total_invoiced ?? 0)}`}
+                  />
+                </Box>
               )}
             </CardContent>
           </Card>
